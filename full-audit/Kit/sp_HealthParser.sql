@@ -1,0 +1,7030 @@
+SET ANSI_NULLS ON;
+SET ANSI_PADDING ON;
+SET ANSI_WARNINGS ON;
+SET ARITHABORT ON;
+SET CONCAT_NULL_YIELDS_NULL ON;
+SET QUOTED_IDENTIFIER ON;
+SET NUMERIC_ROUNDABORT OFF;
+SET IMPLICIT_TRANSACTIONS OFF;
+SET STATISTICS TIME, IO OFF;
+GO
+
+/*
+██╗  ██╗███████╗ █████╗ ██╗  ████████╗██╗  ██╗
+██║  ██║██╔════╝██╔══██╗██║  ╚══██╔══╝██║  ██║
+███████║█████╗  ███████║██║     ██║   ███████║
+██╔══██║██╔══╝  ██╔══██║██║     ██║   ██╔══██║
+██║  ██║███████╗██║  ██║███████╗██║   ██║  ██║
+╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚══════╝╚═╝   ╚═╝  ╚═╝
+
+██████╗  █████╗ ██████╗ ███████╗███████╗██████╗
+██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔════╝██╔══██╗
+██████╔╝███████║██████╔╝███████╗█████╗  ██████╔╝
+██╔═══╝ ██╔══██║██╔══██╗╚════██║██╔══╝  ██╔══██╗
+██║     ██║  ██║██║  ██║███████║███████╗██║  ██║
+╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝╚═╝  ╚═╝
+
+
+Copyright 2026 Darling Data, LLC
+https://www.erikdarling.com/
+
+For usage and licensing details, run:
+EXECUTE sp_HealthParser
+    @help = 1;
+
+For working through errors:
+EXECUTE sp_HealthParser
+    @debug = 1;
+
+For support, head over to GitHub:
+https://code.erikdarling.com
+*/
+
+IF OBJECT_ID(N'dbo.sp_HealthParser', N'P') IS NULL
+   BEGIN
+       EXECUTE (N'CREATE PROCEDURE dbo.sp_HealthParser AS RETURN 138;');
+   END;
+GO
+
+ALTER PROCEDURE
+    dbo.sp_HealthParser
+(
+    @what_to_check varchar(10) = 'all', /*Specify which portion of the data to check*/
+    @start_date datetimeoffset(7) = NULL, /*Begin date for events*/
+    @end_date datetimeoffset(7) = NULL, /*End date for events*/
+    @warnings_only bit = 0, /*Only show results from recorded warnings*/
+    @database_name sysname = NULL, /*Filter to a specific database for blocking*/
+    @wait_duration_ms bigint = 500, /*Minimum duration to show query waits*/
+    @wait_round_interval_minutes bigint = 60, /*Nearest interval to round wait stats to*/
+    @skip_locks bit = 0, /*Skip the blocking and deadlocks*/
+    @skip_waits bit = 0, /*Skip the wait stats*/
+    @use_ring_buffer bit = 0, /*Use ring_buffer target instead of file target for system_health session*/
+    @pending_task_threshold integer = 10, /*Minimum number of pending tasks to care about*/
+    @log_to_table bit = 0, /*enable logging to permanent tables*/
+    @log_database_name sysname = NULL, /*database to store logging tables*/
+    @log_schema_name sysname = NULL, /*schema to store logging tables*/
+    @log_table_name_prefix sysname = 'HealthParser', /*prefix for all logging tables*/
+    @log_retention_days integer = 30, /*Number of days to keep logs, 0 = keep indefinitely*/
+    @debug bit = 0, /*Select from temp tables to get event data in raw xml*/
+    @help bit = 0, /*Get help*/
+    @version varchar(30) = NULL OUTPUT, /*Script version*/
+    @version_date datetime = NULL OUTPUT /*Script date*/
+)
+WITH
+RECOMPILE
+AS
+BEGIN
+    SET STATISTICS XML OFF;
+    SET NOCOUNT ON;
+    SET XACT_ABORT OFF;
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+    SELECT
+        @version = '3.11',
+        @version_date = '20261101';
+
+    IF @help = 1
+    BEGIN
+        SELECT
+            introduction =
+                'hi, i''m sp_HealthParser!' UNION ALL
+        SELECT  'you can use me to examine the contents of the system_health extended event session' UNION ALL
+        SELECT  'i apologize if i take a long time, i have to do a lot of XML processing' UNION ALL
+        SELECT  'you got me from https://code.erikdarling.com' UNION ALL
+        SELECT  'from your loving sql server consultant, erik darling: https://erikdarling.com';
+
+        /*
+        Parameters
+        */
+        SELECT
+            parameter_name =
+                ap.name,
+            data_type =
+                t.name,
+            description =
+                CASE
+                    ap.name
+                    WHEN N'@what_to_check' THEN N'areas of system health to check'
+                    WHEN N'@start_date' THEN N'earliest date to show data for; a value without an offset (or with +00:00) is server local time, like the output; converted to UTC internally'
+                    WHEN N'@end_date' THEN N'latest date to show data for; a value without an offset (or with +00:00) is server local time, like the output; converted to UTC internally'
+                    WHEN N'@warnings_only' THEN N'only show rows where a warning was reported (the blocked process report is not filtered)'
+                    WHEN N'@database_name' THEN N'database name to show blocking events for'
+                    WHEN N'@wait_duration_ms' THEN N'minimum wait duration'
+                    WHEN N'@wait_round_interval_minutes' THEN N'interval to round minutes to for wait stats'
+                    WHEN N'@skip_locks' THEN N'skip the blocking and deadlocking section'
+                    WHEN N'@skip_waits' THEN N'skip the wait stats section'
+                    WHEN N'@use_ring_buffer' THEN N'use ring_buffer target instead of file target for faster collection'
+                    WHEN N'@pending_task_threshold' THEN N'minimum number of pending tasks to display'
+                    WHEN N'@log_to_table' THEN N'enable logging to permanent tables instead of returning results'
+                    WHEN N'@log_database_name' THEN N'database to store logging tables'
+                    WHEN N'@log_schema_name' THEN N'schema to store logging tables'
+                    WHEN N'@log_table_name_prefix' THEN N'prefix for all logging tables'
+                    WHEN N'@log_retention_days' THEN N'how many days of data to retain'
+                    WHEN N'@version' THEN N'OUTPUT; for support'
+                    WHEN N'@version_date' THEN N'OUTPUT; for support'
+                    WHEN N'@help' THEN N'how you got here'
+                    WHEN N'@debug' THEN N'prints dynamic sql, selects from temp tables'
+                END,
+            valid_inputs =
+                CASE
+                    ap.name
+                    WHEN N'@what_to_check' THEN N'all, waits, disk, cpu, memory, system, locking (also accepts wait, blocking, blocks, deadlock, deadlocks, lock, locks)'
+                    WHEN N'@start_date' THEN N'a reasonable date'
+                    WHEN N'@end_date' THEN N'a reasonable date'
+                    WHEN N'@warnings_only' THEN N'NULL, 0, 1'
+                    WHEN N'@database_name' THEN N'the name of a database'
+                    WHEN N'@wait_duration_ms' THEN N'the minimum duration of a wait for queries with interesting waits'
+                    WHEN N'@wait_round_interval_minutes' THEN N'interval to round minutes to for top wait stats by count and duration'
+                    WHEN N'@skip_locks' THEN N'0 or 1'
+                    WHEN N'@skip_waits' THEN N'0 or 1'
+                    WHEN N'@use_ring_buffer' THEN N'0 or 1'
+                    WHEN N'@pending_task_threshold' THEN N'a valid integer'
+                    WHEN N'@log_to_table' THEN N'0 or 1'
+                    WHEN N'@log_database_name' THEN N'any valid database name'
+                    WHEN N'@log_schema_name' THEN N'any valid schema name'
+                    WHEN N'@log_table_name_prefix' THEN N'any valid identifier, 111 characters or fewer'
+                    WHEN N'@log_retention_days' THEN N'a positive integer, or 0 to keep logs indefinitely'
+                    WHEN N'@version' THEN N'none'
+                    WHEN N'@version_date' THEN N'none'
+                    WHEN N'@help' THEN N'0 or 1'
+                    WHEN N'@debug' THEN N'0 or 1'
+                END,
+            defaults =
+                CASE
+                    ap.name
+                    WHEN N'@what_to_check' THEN N'all'
+                    WHEN N'@start_date' THEN N'seven days back'
+                    WHEN N'@end_date' THEN N'current date'
+                    WHEN N'@warnings_only' THEN N'0'
+                    WHEN N'@database_name' THEN N'NULL'
+                    WHEN N'@wait_duration_ms' THEN N'500'
+                    WHEN N'@wait_round_interval_minutes' THEN N'60'
+                    WHEN N'@skip_locks' THEN N'0'
+                    WHEN N'@skip_waits' THEN N'0'
+                    WHEN N'@use_ring_buffer' THEN N'0'
+                    WHEN N'@pending_task_threshold' THEN N'10'
+                    WHEN N'@log_to_table' THEN N'0'
+                    WHEN N'@log_database_name' THEN N'NULL (current database)'
+                    WHEN N'@log_schema_name' THEN N'NULL (dbo)'
+                    WHEN N'@log_table_name_prefix' THEN N'HealthParser'
+                    WHEN N'@log_retention_days' THEN N'30'
+                    WHEN N'@version' THEN N'none; OUTPUT'
+                    WHEN N'@version_date' THEN N'none; OUTPUT'
+                    WHEN N'@help' THEN N'0'
+                    WHEN N'@debug' THEN N'0'
+                END
+        FROM sys.all_parameters AS ap
+        JOIN sys.all_objects AS o
+          ON ap.object_id = o.object_id
+        JOIN sys.types AS t
+          ON  ap.system_type_id = t.system_type_id
+          AND ap.user_type_id = t.user_type_id
+        WHERE o.name = N'sp_HealthParser'
+        ORDER BY
+            ap.parameter_id
+        OPTION(RECOMPILE);
+
+        SELECT
+            mit_license_yo = 'i am MIT licensed, so like, do whatever'
+
+        UNION ALL
+
+        SELECT
+            mit_license_yo = 'see printed messages for full license';
+
+        RAISERROR('
+MIT License
+
+Copyright 2026 Darling Data, LLC
+
+https://www.erikdarling.com/
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+', 0, 0) WITH NOWAIT;
+
+        RETURN;
+    END; /*End help section*/
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR('Declaring variables', 0, 0) WITH NOWAIT;
+    END;
+
+    DECLARE
+        @sql nvarchar(max) =
+            N'',
+        @params nvarchar(max) =
+            N'@start_date datetimeoffset(7),
+              @end_date datetimeoffset(7)',
+        @azure bit  =
+            CASE
+                WHEN
+                    CONVERT
+                    (
+                        integer,
+                        SERVERPROPERTY('EngineEdition')
+                    ) = 5
+                THEN 1
+                ELSE 0
+            END,
+        @azure_msg nchar(1),
+        @mi bit  =
+            CASE
+                WHEN
+                    CONVERT
+                    (
+                        integer,
+                        SERVERPROPERTY('EngineEdition')
+                    ) = 8
+                THEN 1
+                ELSE 0
+            END,
+        @mi_msg nchar(1),
+        @dbid integer =
+            DB_ID(@database_name),
+        @timestamp_utc_mode tinyint,
+        @sql_template nvarchar(max) = N'',
+        @time_filter nvarchar(max) = N'',
+        @cross_apply nvarchar(max) = N'',
+        @collection_cursor CURSOR,
+        @area_name varchar(20),
+        @object_name sysname,
+        @temp_table sysname,
+        @insert_list sysname,
+        @collection_sql nvarchar(max),
+        @one_pass_template nvarchar(max) = N'',
+        @copy_template nvarchar(max) = N'',
+        @object_list nvarchar(max) = N'',
+        @event_tables integer = 0,
+        @busy_event_tables integer = 0,
+        @one_pass bit = 0,
+        @ring_buffer_events integer,
+        @ring_buffer_shown integer,
+        /*
+        Log to table stuff.
+
+        These hold fully-qualified, QUOTENAME'd three-part names, not
+        single identifiers — each part can quote out to 258 characters
+        (128 doubled brackets plus delimiters), so three parts and two
+        dots need 776. sysname silently truncated long-but-legal names
+        and the resulting CREATE TABLE failed.
+        */
+        @log_table_significant_waits nvarchar(776),
+        @log_table_waits_by_count nvarchar(776),
+        @log_table_waits_by_duration nvarchar(776),
+        @log_table_io_issues nvarchar(776),
+        @log_table_cpu_tasks nvarchar(776),
+        @log_table_memory_conditions nvarchar(776),
+        @log_table_memory_broker nvarchar(776),
+        @log_table_memory_node_oom nvarchar(776),
+        @log_table_system_health nvarchar(776),
+        @log_table_scheduler_issues nvarchar(776),
+        @log_table_severe_errors nvarchar(776),
+        @log_table_pending_tasks nvarchar(776),
+        @log_table_blocking nvarchar(776),
+        @log_table_deadlocks nvarchar(776),
+        @cleanup_date datetime2(7),
+        @check_sql nvarchar(max) = N'',
+        @create_sql nvarchar(max) = N'',
+        @insert_sql nvarchar(max) = N'',
+        @log_database_schema nvarchar(1024),
+        @max_event_time datetime2(7),
+        @fallback_date datetime2(7),
+        @dsql nvarchar(max) = N'',
+        @mdsql_template nvarchar(max) = N'',
+        @mdsql_execute nvarchar(max) = N'',
+        @start_date_debug nvarchar(50),
+        @end_date_debug nvarchar(50);
+
+    IF @azure = 1
+    BEGIN
+        RAISERROR('This won''t work in Azure because it''s horrible', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR('Fixing parameters and variables', 0, 0) WITH NOWAIT;
+    END;
+
+    /*
+    Normalize dates to UTC offset for comparison with system_health events.
+    When dates are NULL, use SYSUTCDATETIME(), which is already UTC.
+
+    The results show event times in server local time, so a date passed
+    without an offset is read as server local time too, the same way
+    sp_QuickieStore and sp_HumanEventsBlockViewer read plain dates.
+    It used to be read as UTC, so a window copied from the output missed
+    its own events by the UTC offset. A plain value converts to
+    datetimeoffset with an offset of +00:00, so an explicit +00:00 also
+    reads as local; pass any other offset to give an exact instant.
+    SWITCHOFFSET then converts to UTC.
+    */
+    SELECT
+        @start_date =
+            ISNULL
+            (
+                SWITCHOFFSET
+                (
+                    CASE
+                        WHEN DATEPART(TZOFFSET, @start_date) = 0
+                        THEN
+                            TODATETIMEOFFSET
+                            (
+                                CONVERT(datetime2(7), @start_date),
+                                DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+                            )
+                        ELSE @start_date
+                    END,
+                    '+00:00'
+                ),
+                DATEADD
+                (
+                    DAY,
+                    -7,
+                    SYSUTCDATETIME()
+                )
+            ),
+        @end_date =
+            ISNULL
+            (
+                SWITCHOFFSET
+                (
+                    CASE
+                        WHEN DATEPART(TZOFFSET, @end_date) = 0
+                        THEN
+                            TODATETIMEOFFSET
+                            (
+                                CONVERT(datetime2(7), @end_date),
+                                DATEPART(TZOFFSET, SYSDATETIMEOFFSET())
+                            )
+                        ELSE @end_date
+                    END,
+                    '+00:00'
+                ),
+                SYSUTCDATETIME()
+            ),
+        @wait_round_interval_minutes = /*do this i guess?*/
+            CASE
+                WHEN @wait_round_interval_minutes < 1
+                THEN 1
+                ELSE @wait_round_interval_minutes
+            END,
+        @azure_msg =
+            CONVERT(nchar(1), @azure),
+        @mi_msg =
+            CONVERT(nchar(1), @mi),
+        @timestamp_utc_mode =
+            CASE
+                WHEN EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM sys.all_columns AS ac
+                    WHERE ac.object_id = OBJECT_ID(N'sys.fn_xe_file_target_read_file')
+                    AND   ac.name = N'timestamp_utc'
+                )
+                THEN 1 +
+                    CASE
+                        WHEN
+                            PARSENAME
+                            (
+                                CONVERT
+                                (
+                                    sysname,
+                                    SERVERPROPERTY('PRODUCTVERSION')
+                                ),
+                                4
+                            ) > 16
+                        THEN 1
+                        ELSE 0
+                    END +
+                    CASE
+                        WHEN @mi = 1
+                        THEN 1
+                        ELSE 0
+                    END
+                ELSE 0
+            END,
+        @sql_template += N'
+    INSERT INTO
+        {temp_table}
+    WITH
+        (TABLOCK)
+    (
+        {insert_list}
+    )
+    SELECT
+        {object_name} =
+            ISNULL
+            (
+                xml.{object_name},
+                CONVERT(xml, N''<event>event</event>'')
+            )
+    FROM
+    (
+        SELECT
+            {object_name} =
+                TRY_CAST(fx.event_data AS xml)
+        FROM sys.fn_xe_file_target_read_file(N''system_health*.xel'', NULL, NULL, NULL) AS fx
+        WHERE fx.object_name = N''{object_name}'' {time_filter}
+    ) AS xml
+    {cross_apply}
+    OPTION(RECOMPILE);
+',
+        /*
+        {table_check_literal} and {table_check} carry the same table
+        name, but one lands inside a quoted string and the other is an
+        identifier. A name containing a single quote (legal in delimited
+        identifiers) is fine in the identifier position and fatal in the
+        literal one unless its quotes are doubled — so the literal
+        placeholder gets the quote-doubled value at every substitution
+        site, and they cannot share a placeholder.
+        */
+        /*
+        @fallback_date covers the first logging run against empty
+        tables. It used to be UTC now minus one day, which ignored
+        @start_date and was compared with event_time columns stored in
+        server local time, so a first run west of UTC logged only the
+        last 19 hours or so. It is now the start of the requested
+        window, in server local time (set below).
+        */
+        @mdsql_template = N'
+    IF OBJECT_ID(''{table_check_literal}'', ''U'') IS NOT NULL
+    BEGIN
+        SELECT
+            @max_event_time =
+                ISNULL
+                (
+                    MAX({date_column}),
+                    @fallback_date
+                )
+        FROM {table_check};
+    END;
+';
+
+    SELECT
+        @start_date_debug = @start_date,
+        @end_date_debug = @end_date,
+        @fallback_date =
+            CONVERT
+            (
+                datetime2(7),
+                SWITCHOFFSET
+                (
+                    @start_date,
+                    DATENAME(TZOFFSET, SYSDATETIMEOFFSET())
+                )
+            );
+
+    IF @timestamp_utc_mode = 0
+    BEGIN
+        /* Pre-2017 handling */
+        SET @time_filter = N'';
+        SET @cross_apply = N'CROSS APPLY xml.{object_name}.nodes(''/event'') AS e(x)
+CROSS APPLY (SELECT x.value( ''(@timestamp)[1]'', ''datetimeoffset'' )) ca ([utc_timestamp])
+WHERE ca.utc_timestamp >= @start_date
+AND   ca.utc_timestamp < @end_date';
+    END;
+    ELSE
+    BEGIN
+        /*
+        2017+ handling. Use the same half-open (>= @start_date AND
+        < @end_date) shape as the pre-2017 branch so an event captured
+        at exactly @end_date is not included on 2017+ while excluded
+        on pre-2017 — previously BETWEEN meant a closed interval on
+        2017+ and a row at the boundary could appear or not depending
+        on which branch ran.
+        */
+        SET @cross_apply = N'CROSS APPLY xml.{object_name}.nodes(''/event'') AS e(x)';
+
+        IF @timestamp_utc_mode = 1
+            SET @time_filter = N'
+    AND   CONVERT(datetimeoffset(7), fx.timestamp_utc) >= @start_date
+    AND   CONVERT(datetimeoffset(7), fx.timestamp_utc) <  @end_date';
+        ELSE
+            SET @time_filter = N'
+    AND   fx.timestamp_utc >= @start_date
+    AND   fx.timestamp_utc <  @end_date';
+    END;
+
+    SET @sql_template =
+        REPLACE
+        (
+            REPLACE
+            (
+                @sql_template,
+                '{time_filter}',
+                @time_filter
+            ),
+            '{cross_apply}',
+            @cross_apply
+        );
+
+    /*
+    When more than one event type is needed, the files are read once
+    for all of them into #xe_events, and @copy_template moves each type
+    into its own table. Same filters and conversion as @sql_template.
+    */
+    SELECT
+        @one_pass_template = N'
+    INSERT INTO
+        #xe_events
+    WITH
+        (TABLOCK)
+    (
+        object_name,
+        event_data
+    )
+    SELECT
+        xml.object_name,
+        event_data =
+            ISNULL
+            (
+                xml.event_data,
+                CONVERT(xml, N''<event>event</event>'')
+            )
+    FROM
+    (
+        SELECT
+            fx.object_name,
+            event_data =
+                TRY_CAST(fx.event_data AS xml)
+        FROM sys.fn_xe_file_target_read_file(N''system_health*.xel'', NULL, NULL, NULL) AS fx
+        WHERE fx.object_name IN ({object_list}) ' +
+        @time_filter + N'
+    ) AS xml
+    ' +
+    REPLACE
+    (
+        @cross_apply,
+        '{object_name}',
+        'event_data'
+    ) + N'
+    OPTION(RECOMPILE);
+',
+        @copy_template = N'
+    INSERT INTO
+        {temp_table}
+    WITH
+        (TABLOCK)
+    (
+        {insert_list}
+    )
+    SELECT
+        xe.event_data
+    FROM #xe_events AS xe
+    WHERE xe.object_name = N''{object_name}''
+    OPTION(RECOMPILE);
+';
+
+    /*If any parameters that expect non-NULL default values get passed in with NULLs, fix them*/
+    SELECT
+        @what_to_check = LOWER(ISNULL(@what_to_check, 'all')),
+        @warnings_only = ISNULL(@warnings_only, 0),
+        @wait_duration_ms = ISNULL(@wait_duration_ms, 500),
+        @wait_round_interval_minutes = ISNULL(@wait_round_interval_minutes, 60),
+        @skip_locks = ISNULL(@skip_locks, 0),
+        @skip_waits = ISNULL(@skip_waits, 0),
+        @use_ring_buffer = ISNULL(@use_ring_buffer, 0),
+        @pending_task_threshold = ISNULL(@pending_task_threshold, 10);
+
+    /*Validate what to check*/
+    IF @what_to_check NOT IN
+        (
+            'all',
+            'cpu',
+            'disk',
+            'locking',
+            'memory',
+            'system',
+            'waits'
+        )
+    BEGIN
+        SELECT
+            @what_to_check =
+                CASE
+                    WHEN @what_to_check = 'wait'
+                    THEN 'waits'
+                    WHEN @what_to_check IN
+                         (
+                           'blocking', 'blocks',
+                           'deadlock', 'deadlocks',
+                           'lock', 'locks'
+                         )
+                    THEN 'locking'
+                    ELSE @what_to_check
+                END;
+    END;
+
+    /*
+    Anything else used to fall back to 'all' without a word, which ran
+    the full (and slowest) check for a typo. Say what is valid instead.
+    */
+    IF @what_to_check NOT IN
+        (
+            'all',
+            'cpu',
+            'disk',
+            'locking',
+            'memory',
+            'system',
+            'waits'
+        )
+    BEGIN
+        RAISERROR('@what_to_check = ''%s'' is not valid. Use all, waits, disk, cpu, memory, system, or locking (wait, blocking, blocks, deadlock, deadlocks, lock, and locks also work).', 11, 1, @what_to_check) WITH NOWAIT;
+        RETURN;
+    END;
+
+    /* Validate logging parameters */
+    IF @log_to_table = 1
+    BEGIN
+        SELECT
+            /* Default database name to current database if not specified */
+            @log_database_name = ISNULL(@log_database_name, DB_NAME()),
+            /* Default schema name to dbo if not specified */
+            @log_schema_name = ISNULL(@log_schema_name, N'dbo'),
+            /* An explicit NULL prefix walks past the length guard and QUOTENAME(NULL) silently no-ops every logging table */
+            @log_table_name_prefix = ISNULL(@log_table_name_prefix, N'HealthParser'),
+            @log_retention_days =
+                CASE
+                    WHEN @log_retention_days < 0
+                    THEN ABS(@log_retention_days)
+                    ELSE @log_retention_days
+                END;
+
+        /*
+        QUOTENAME returns NULL for any input over 128 characters, and a
+        NULL name turns @create_sql NULL, which sys.sp_executesql runs
+        as a silent no-op — no table, no error, no logging. The longest
+        suffix appended to the prefix is _SignificantWaits (17), so the
+        prefix must leave room for it. Fail loudly up front instead.
+        */
+        IF LEN(@log_table_name_prefix) > 111
+        BEGIN
+            RAISERROR('@log_table_name_prefix is limited to 111 characters, so the longest table name suffix (_SignificantWaits) still fits in an identifier. Shorten it and run me again.', 11, 1) WITH NOWAIT;
+            RETURN;
+        END;
+
+        /* Validate database exists */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM sys.databases AS d
+            WHERE d.name = @log_database_name
+        )
+        BEGIN
+            RAISERROR('The specified logging database %s does not exist. Fix @log_database_name and run me again.', 11, 1, @log_database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        SET
+            @log_database_schema =
+                QUOTENAME(@log_database_name) +
+                N'.' +
+                QUOTENAME(@log_schema_name) +
+                N'.';
+
+        /* Generate fully qualified table names */
+        SELECT
+            @log_table_significant_waits =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_SignificantWaits'),
+            @log_table_waits_by_count =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_WaitsByCount'),
+            @log_table_waits_by_duration =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_WaitsByDuration'),
+            @log_table_io_issues =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_IOIssues'),
+            @log_table_cpu_tasks =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_CPUTasks'),
+            @log_table_memory_conditions =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_MemoryConditions'),
+            @log_table_memory_broker =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_MemoryBroker'),
+            @log_table_memory_node_oom =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_MemoryNodeOOM'),
+            @log_table_system_health =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_SystemHealth'),
+            @log_table_scheduler_issues =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_SchedulerIssues'),
+            @log_table_severe_errors =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_SevereErrors'),
+            @log_table_pending_tasks =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_PendingTasks'),
+            @log_table_blocking =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_Blocking'),
+            @log_table_deadlocks =
+                @log_database_schema +
+                QUOTENAME(@log_table_name_prefix + N'_Deadlocks');
+
+        /* Check if schema exists and create it if needed */
+        SET @check_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                WHERE s.name = @schema_name
+            )
+            BEGIN
+                DECLARE
+                    @create_schema_sql nvarchar(max) = N''CREATE SCHEMA '' + QUOTENAME(@schema_name);
+
+                EXECUTE ' + QUOTENAME(@log_database_name) + N'.sys.sp_executesql @create_schema_sql;
+                IF @debug = 1 BEGIN RAISERROR(''Created schema %s in database %s for logging.'', 0, 1, @schema_name, @db_name) WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @check_sql,
+          N'@schema_name sysname,
+            @db_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_database_name,
+            @debug;
+
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_SignificantWaits''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_significant_waits + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    wait_type nvarchar(60) NULL,
+                    duration_ms nvarchar(30) NULL,
+                    signal_duration_ms nvarchar(30) NULL,
+                    wait_resource nvarchar(256) NULL,
+                    query_text xml NULL,
+                    session_id integer NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for significant waits logging.'', 0, 1, ''' + REPLACE(@log_table_significant_waits, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create WaitsByCount table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_WaitsByCount''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_waits_by_count + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time_rounded datetime2(7) NULL,
+                    wait_type nvarchar(60) NULL,
+                    waits nvarchar(30) NULL,
+                    average_wait_time_ms nvarchar(30) NULL,
+                    max_wait_time_ms nvarchar(30) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for waits by count logging.'', 0, 1, ''' + REPLACE(@log_table_waits_by_count, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create WaitsByDuration table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_WaitsByDuration''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_waits_by_duration + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time_rounded datetime2(7) NULL,
+                    wait_type nvarchar(60) NULL,
+                    average_wait_time_ms nvarchar(30) NULL,
+                    max_wait_time_ms nvarchar(30) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for waits by duration logging.'', 0, 1, ''' + REPLACE(@log_table_waits_by_duration, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create IOIssues table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_IOIssues''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_io_issues + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    state nvarchar(256) NULL,
+                    ioLatchTimeouts bigint NULL,
+                    intervalLongIos bigint NULL,
+                    totalLongIos bigint NULL,
+                    longestPendingRequests_duration_ms nvarchar(30) NULL,
+                    longestPendingRequests_filePath nvarchar(500) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for IO issues logging.'', 0, 1, ''' + REPLACE(@log_table_io_issues, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create CPUTasks table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_CPUTasks''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_cpu_tasks + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    state nvarchar(256) NULL,
+                    maxWorkers bigint NULL,
+                    workersCreated bigint NULL,
+                    workersIdle bigint NULL,
+                    tasksCompletedWithinInterval bigint NULL,
+                    pendingTasks bigint NULL,
+                    oldestPendingTaskWaitingTime bigint NULL,
+                    hasUnresolvableDeadlockOccurred bit NULL,
+                    hasDeadlockedSchedulersOccurred bit NULL,
+                    didBlockingOccur bit NULL,
+                    pending_user_requests bigint NULL,
+                    pending_entry_points nvarchar(max) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for CPU tasks logging.'', 0, 1, ''' + REPLACE(@log_table_cpu_tasks, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END;
+
+            /*
+            Tables created by older versions do not have the pending task
+            columns, which replaced the _PendingTasks table. Add them.
+            */
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON s.schema_id = t.schema_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                  ON c.object_id = t.object_id
+                WHERE t.name = @table_name + N''_CPUTasks''
+                AND   s.name = @schema_name
+                AND   c.name = N''pending_user_requests''
+            )
+            BEGIN
+                ALTER TABLE ' + @log_table_cpu_tasks + N'
+                ADD
+                    pending_user_requests bigint NULL,
+                    pending_entry_points nvarchar(max) NULL;
+                IF @debug = 1 BEGIN RAISERROR(''Added the pending task columns to %s.'', 0, 1, ''' + REPLACE(@log_table_cpu_tasks, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /*
+        Create MemoryConditions table if it doesn't exist. Tables from
+        older versions also have a name column, which was always the
+        first memory report's name. It is nullable in every version, so
+        the insert below, which leaves it out, works against them too.
+        */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_MemoryConditions''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_memory_conditions + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    lastNotification nvarchar(128) NULL,
+                    outOfMemoryExceptions bigint NULL,
+                    isAnyPoolOutOfMemory bit NULL,
+                    processOutOfMemoryPeriod bigint NULL,
+                    available_physical_memory_gb bigint NULL,
+                    available_virtual_memory_gb bigint NULL,
+                    available_paging_file_gb bigint NULL,
+                    working_set_gb bigint NULL,
+                    percent_of_committed_memory_in_ws bigint NULL,
+                    page_faults bigint NULL,
+                    system_physical_memory_high bigint NULL,
+                    system_physical_memory_low bigint NULL,
+                    process_physical_memory_low bigint NULL,
+                    process_virtual_memory_low bigint NULL,
+                    vm_reserved_gb bigint NULL,
+                    vm_committed_gb bigint NULL,
+                    locked_pages_allocated bigint NULL,
+                    large_pages_allocated bigint NULL,
+                    emergency_memory_gb bigint NULL,
+                    emergency_memory_in_use_gb bigint NULL,
+                    target_committed_gb bigint NULL,
+                    current_committed_gb bigint NULL,
+                    pages_allocated bigint NULL,
+                    pages_reserved bigint NULL,
+                    pages_free bigint NULL,
+                    pages_in_use bigint NULL,
+                    page_alloc_potential bigint NULL,
+                    numa_growth_phase bigint NULL,
+                    last_oom_factor bigint NULL,
+                    last_os_error bigint NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory conditions logging.'', 0, 1, ''' + REPLACE(@log_table_memory_conditions, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create MemoryBroker table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_MemoryBroker''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_memory_broker + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    broker_id bigint NULL,
+                    pool_metadata_id bigint NULL,
+                    delta_time bigint NULL,
+                    memory_ratio bigint NULL,
+                    new_target bigint NULL,
+                    overall bigint NULL,
+                    rate bigint NULL,
+                    currently_predicated bigint NULL,
+                    currently_allocated bigint NULL,
+                    previously_allocated bigint NULL,
+                    broker nvarchar(256) NULL,
+                    notification nvarchar(256) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory broker logging.'', 0, 1, ''' + REPLACE(@log_table_memory_broker, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create MemoryNodeOOM table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_MemoryNodeOOM''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_memory_node_oom + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    node_id bigint NULL,
+                    memory_node_id bigint NULL,
+                    memory_utilization_pct bigint NULL,
+                    total_physical_memory_kb bigint NULL,
+                    available_physical_memory_kb bigint NULL,
+                    total_page_file_kb bigint NULL,
+                    available_page_file_kb bigint NULL,
+                    total_virtual_address_space_kb bigint NULL,
+                    available_virtual_address_space_kb bigint NULL,
+                    target_kb bigint NULL,
+                    reserved_kb bigint NULL,
+                    committed_kb bigint NULL,
+                    shared_committed_kb numeric(38,0) NULL,
+                    awe_kb bigint NULL,
+                    pages_kb bigint NULL,
+                    failure_type nvarchar(256) NULL,
+                    failure_value bigint NULL,
+                    resources bigint NULL,
+                    factor_text nvarchar(256) NULL,
+                    factor_value bigint NULL,
+                    last_error bigint NULL,
+                    pool_metadata_id bigint NULL,
+                    is_process_in_job nvarchar(10) NULL,
+                    is_system_physical_memory_high nvarchar(10) NULL,
+                    is_system_physical_memory_low nvarchar(10) NULL,
+                    is_process_physical_memory_low nvarchar(10) NULL,
+                    is_process_virtual_memory_low nvarchar(10) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for memory node OOM logging.'', 0, 1, ''' + REPLACE(@log_table_memory_node_oom, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create SystemHealth table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_SystemHealth''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_system_health + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    state nvarchar(256) NULL,
+                    spinlockBackoffs bigint NULL,
+                    sickSpinlockType nvarchar(256) NULL,
+                    sickSpinlockTypeAfterAv nvarchar(256) NULL,
+                    latchWarnings bigint NULL,
+                    isAccessViolationOccurred bigint NULL,
+                    writeAccessViolationCount bigint NULL,
+                    totalDumpRequests bigint NULL,
+                    intervalDumpRequests bigint NULL,
+                    nonYieldingTasksReported bigint NULL,
+                    pageFaults bigint NULL,
+                    systemCpuUtilization bigint NULL,
+                    sqlCpuUtilization bigint NULL,
+                    BadPagesDetected bigint NULL,
+                    BadPagesFixed bigint NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for system health logging.'', 0, 1, ''' + REPLACE(@log_table_system_health, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create SchedulerIssues table if it doesn't exist */
+        SET @create_sql = N'
+            /*
+            Old versions of this table were shaped around per-scheduler
+            columns (scheduler_id, status, ...) that the scheduler event
+            never actually carried, so nothing was ever inserted into
+            them — the collection filtered on an event name that does
+            not exist. That makes dropping an old-shape table lossless,
+            and it has to happen or the reshaped INSERT fails against it.
+            */
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON s.schema_id = t.schema_id
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+                  ON c.object_id = t.object_id
+                WHERE t.name = @table_name + N''_SchedulerIssues''
+                AND   s.name = @schema_name
+                AND   c.name = N''scheduler_id''
+            )
+            BEGIN
+                DROP TABLE ' + @log_table_scheduler_issues + N';
+            END;
+
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_SchedulerIssues''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_scheduler_issues + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    sql_cpu_utilization integer NULL,
+                    other_process_cpu integer NULL,
+                    system_idle integer NULL,
+                    memory_utilization integer NULL,
+                    page_faults nvarchar(30) NULL,
+                    working_set_delta_mb decimal(19, 2) NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for scheduler issues logging.'', 0, 1, ''' + REPLACE(@log_table_scheduler_issues, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create SevereErrors table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_SevereErrors''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_severe_errors + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    error_number integer NULL,
+                    severity integer NULL,
+                    state integer NULL,
+                    message nvarchar(max) NULL,
+                    database_name sysname NULL,
+                    database_id integer NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for severe errors logging.'', 0, 1, ''' + REPLACE(@log_table_severe_errors, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create Blocking table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Blocking''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_blocking + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_time datetime2(7) NULL,
+                    currentdbname nvarchar(128) NULL,
+                    activity varchar(8) NULL,
+                    spid integer NULL,
+                    ecid integer NULL,
+                    query_text xml NULL,
+                    wait_time_ms bigint NULL,
+                    status nvarchar(10) NULL,
+                    isolation_level nvarchar(50) NULL,
+                    transaction_count integer NULL,
+                    last_transaction_started datetime2(7) NULL,
+                    last_transaction_completed datetime2(7) NULL,
+                    client_option_1 varchar(8000) NULL,
+                    client_option_2 varchar(8000) NULL,
+                    wait_resource nvarchar(1024) NULL,
+                    priority integer NULL,
+                    log_used bigint NULL,
+                    client_app nvarchar(256) NULL,
+                    host_name nvarchar(256) NULL,
+                    login_name nvarchar(256) NULL,
+                    process_id sysname NULL,
+                    scheduler_id bigint NULL,
+                    kpid bigint NULL,
+                    sbid bigint NULL,
+                    last_attention datetime2(7) NULL,
+                    xactid bigint NULL,
+                    currentdb bigint NULL,
+                    lock_timeout bigint NULL,
+                    host_pid bigint NULL,
+                    task_priority bigint NULL,
+                    owner_id bigint NULL,
+                    transaction_name nvarchar(1024) NULL,
+                    last_tran_started datetime2(7) NULL,
+                    xdes sysname NULL,
+                    lock_mode nvarchar(10) NULL,
+                    blocked_process_report xml NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for blocking logging.'', 0, 1, ''' + REPLACE(@log_table_blocking, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Create Deadlocks table if it doesn't exist */
+        SET @create_sql = N'
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+                JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+                  ON t.schema_id = s.schema_id
+                WHERE t.name = @table_name + N''_Deadlocks''
+                AND   s.name = @schema_name
+            )
+            BEGIN
+                CREATE TABLE ' + @log_table_deadlocks + N'
+                (
+                    id bigint IDENTITY,
+                    collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                    event_date datetime2(7) NULL,
+                    is_victim integer NULL,
+                    database_name sysname NULL,
+                    current_database_name sysname NULL,
+                    query_text xml NULL,
+                    deadlock_resources xml NULL,
+                    isolation_level sysname NULL,
+                    lock_mode sysname NULL,
+                    status sysname NULL,
+                    wait_time bigint NULL,
+                    log_used bigint NULL,
+                    transaction_name sysname NULL,
+                    transaction_count bigint NULL,
+                    client_option_1 varchar(500) NULL,
+                    client_option_2 varchar(500) NULL,
+                    last_tran_started datetime2(7) NULL,
+                    last_batch_started datetime2(7) NULL,
+                    last_batch_completed datetime2(7) NULL,
+                    client_app nvarchar(1024) NULL,
+                    host_name sysname NULL,
+                    login_name sysname NULL,
+                    priority smallint NULL,
+                    deadlock_graph xml NULL,
+                    PRIMARY KEY CLUSTERED (collection_time, id)
+                );
+                IF @debug = 1 BEGIN RAISERROR(''Created table %s for deadlocks logging.'', 0, 1, ''' + REPLACE(@log_table_deadlocks, N'''', N'''''') + N''') WITH NOWAIT; END;
+            END';
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@schema_name sysname,
+            @table_name sysname,
+            @debug bit',
+            @log_schema_name,
+            @log_table_name_prefix,
+            @debug;
+
+        /* Handle log retention if specified */
+        IF @log_to_table = 1 AND @log_retention_days > 0
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Cleaning up log tables older than %i days', 0, 1, @log_retention_days) WITH NOWAIT;
+            END;
+
+            SET @cleanup_date =
+                DATEADD
+                (
+                    DAY,
+                    -@log_retention_days,
+                    SYSDATETIME()
+                );
+
+            /* Clean up each log table */
+            SET @dsql = N'
+    DELETE FROM ' + @log_table_significant_waits + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_waits_by_count + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_waits_by_duration + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_io_issues + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_cpu_tasks + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_memory_conditions + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_memory_broker + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_memory_node_oom + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_system_health + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_scheduler_issues + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_severe_errors + '
+    WHERE collection_time < @cleanup_date;
+
+    /*
+    Pending task entry points used to go to _PendingTasks; they are
+    columns of _CPUTasks now. The table is no longer created or
+    written, but one left by an older version still ages out.
+    */
+    IF OBJECT_ID(N''' + REPLACE(@log_table_pending_tasks, N'''', N'''''') + ''', N''U'') IS NOT NULL
+    BEGIN
+        DELETE FROM ' + @log_table_pending_tasks + '
+        WHERE collection_time < @cleanup_date;
+    END;
+
+    DELETE FROM ' + @log_table_blocking + '
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_deadlocks + '
+    WHERE collection_time < @cleanup_date;
+            ';
+
+            IF @debug = 1
+            BEGIN
+                PRINT @dsql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @dsql,
+              N'@cleanup_date datetime2(7)',
+                @cleanup_date;
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Log cleanup complete', 0, 0) WITH NOWAIT;
+            END;
+        END;
+    END;
+
+    IF @debug = 1
+    BEGIN
+        RAISERROR('Creating temp tables', 0, 0) WITH NOWAIT;
+    END;
+
+    DECLARE
+        @collection_areas table
+    (
+        id tinyint IDENTITY PRIMARY KEY CLUSTERED,
+        area_name varchar(20) NOT NULL,
+        object_name sysname NOT NULL,
+        temp_table sysname NOT NULL,
+        insert_list sysname NOT NULL,
+        should_collect bit NOT NULL DEFAULT 0,
+        is_processed bit NOT NULL DEFAULT 0
+    );
+
+    INSERT INTO
+        @collection_areas
+    (
+        area_name,
+        object_name,
+        temp_table,
+        insert_list,
+        should_collect
+    )
+    SELECT
+        v.area_name,
+        v.object_name,
+        v.temp_table,
+        v.insert_list,
+        should_collect =
+            CASE
+                WHEN @what_to_check = 'all'
+                THEN
+                    CASE
+                        WHEN v.area_name = 'locking'
+                        AND  @skip_locks = 1
+                        THEN 0
+                        WHEN v.area_name = 'waits'
+                        AND  @skip_waits = 1
+                        THEN 0
+                        ELSE 1
+                    END
+                WHEN @what_to_check = v.area_name
+                THEN 1
+                ELSE 0
+            END
+    FROM
+    (
+    /*
+    Every area an output section reads under must have a row here for
+    every event that section consumes, or that section silently returns
+    nothing for that @what_to_check value — the readers do not collect
+    for themselves. Multiple rows may share a temp_table safely: the
+    collection cursor marks the whole table collected after its first
+    pass, so it is still read exactly once.
+
+    The scheduler event's real name is
+    scheduler_monitor_system_health_ring_buffer_recorded — the short
+    name this used to filter on matches nothing, on any version, so the
+    scheduler section had never returned a single row. The scheduler
+    output runs under 'system' and 'cpu', and the CPU worker-thread,
+    pending-task, and memory sections all read
+    sp_server_diagnostics_component_result, so 'cpu' and 'memory' need
+    rows for it too.
+    */
+    VALUES
+        ('cpu', 'scheduler_monitor_system_health_ring_buffer_recorded', '#scheduler_monitor', 'scheduler_monitor'),
+        ('cpu', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
+        ('disk', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
+        ('locking', 'xml_deadlock_report', '#xml_deadlock_report', 'xml_deadlock_report'),
+        ('locking', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
+        ('waits', 'wait_info', '#wait_info', 'wait_info'),
+        ('waits', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
+        ('system', 'scheduler_monitor_system_health_ring_buffer_recorded', '#scheduler_monitor', 'scheduler_monitor'),
+        ('system', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
+        ('system', 'error_reported', '#error_reported', 'error_reported'),
+        ('memory', 'sp_server_diagnostics_component_result', '#sp_server_diagnostics_component_result', 'sp_server_diagnostics_component_result'),
+        ('memory', 'memory_broker_ring_buffer_recorded', '#memory_broker', 'memory_broker'),
+        ('memory', 'memory_node_oom_ring_buffer_recorded', '#memory_node_oom', 'memory_node_oom')
+    ) AS v(area_name, object_name, temp_table, insert_list);
+
+    IF @debug = 1
+    BEGIN
+        SELECT
+            table_name = '@collection_areas',
+            ca.*
+        FROM @collection_areas AS ca
+        ORDER BY
+            ca.id
+        OPTION(RECOMPILE);
+    END;
+
+    /*
+    The primary key turns each NOT EXISTS probe against this list into a
+    seek; without it, every wait row scanned the whole list.
+    */
+    CREATE TABLE
+        #ignore_waits
+    (
+        wait_type nvarchar(60) NOT NULL PRIMARY KEY CLUSTERED
+    );
+
+    CREATE TABLE
+        #ignore_errors
+    (
+        error_number integer NOT NULL
+    );
+
+    CREATE TABLE
+        #wait_info
+    (
+        wait_info xml NOT NULL
+    );
+
+    CREATE TABLE
+        #sp_server_diagnostics_component_result
+    (
+        sp_server_diagnostics_component_result xml NOT NULL,
+        component varchar(30) NULL
+    );
+
+    CREATE TABLE
+        #xml_deadlock_report
+    (
+        xml_deadlock_report xml NOT NULL
+    );
+
+    CREATE TABLE
+        #blocking_xml
+    (
+        event_time datetime2 NOT NULL,
+        human_events_xml xml NOT NULL
+    );
+
+    CREATE TABLE
+        #xe_events
+    (
+        object_name sysname NOT NULL,
+        event_data xml NOT NULL
+    );
+
+    CREATE TABLE
+        #x
+    (
+        x xml NOT NULL
+    );
+
+    CREATE TABLE
+        #ring_buffer
+    (
+        ring_buffer xml NOT NULL,
+        event_name sysname NULL
+    );
+
+    CREATE TABLE
+        #scheduler_monitor
+    (
+        scheduler_monitor xml NOT NULL
+    );
+
+    CREATE TABLE
+        #error_reported
+    (
+        error_reported xml NOT NULL
+    );
+
+    CREATE TABLE
+        #memory_broker
+    (
+        memory_broker xml NOT NULL
+    );
+
+    CREATE TABLE
+        #memory_node_oom
+    (
+        memory_node_oom xml NOT NULL
+    );
+
+    /*The more you ignore waits, the worser they get*/
+    IF  @what_to_check IN ('all', 'waits')
+    AND @skip_waits = 0
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting ignorable waits to #ignore_waits', 0, 0) WITH NOWAIT;
+        END;
+
+        INSERT
+            #ignore_waits
+        WITH
+            (TABLOCKX)
+        (
+            wait_type
+        )
+        SELECT
+            dows.wait_type
+        FROM sys.dm_os_wait_stats AS dows
+        WHERE dows.wait_type IN
+        (
+            N'ASYNC_IO_COMPLETION', N'AZURE_IMDS_VERSIONS', N'BROKER_EVENTHANDLER', N'BROKER_RECEIVE_WAITFOR',
+            N'BROKER_TASK_STOP', N'BROKER_TO_FLUSH', N'BROKER_TRANSMITTER', N'CHECKPOINT_QUEUE',
+            N'CHKPT', N'CLR_AUTO_EVENT', N'CLR_MANUAL_EVENT', N'CLR_SEMAPHORE',
+            N'DBMIRROR_DBM_EVENT', N'DBMIRROR_DBM_MUTEX', N'DBMIRROR_EVENTS_QUEUE', N'DBMIRROR_SEND',
+            N'DBMIRROR_WORKER_QUEUE', N'DBMIRRORING_CMD', N'DIRTY_PAGE_POLL', N'DISPATCHER_QUEUE_SEMAPHORE',
+            N'FSAGENT', N'FT_IFTS_SCHEDULER_IDLE_WAIT', N'FT_IFTSHC_MUTEX', N'HADR_CLUSAPI_CALL',
+            N'HADR_FILESTREAM_IOMGR_IOCOMPLETION', N'HADR_LOGCAPTURE_WAIT', N'HADR_NOTIFICATION_DEQUEUE', N'HADR_TIMER_TASK',
+            N'HADR_WORK_QUEUE', N'KSOURCE_WAKEUP', N'LAZYWRITER_SLEEP', N'LOGMGR_QUEUE',
+            N'MEMORY_ALLOCATION_EXT', N'ONDEMAND_TASK_QUEUE', N'PARALLEL_REDO_DRAIN_WORKER', N'PARALLEL_REDO_LOG_CACHE',
+            N'PARALLEL_REDO_TRAN_LIST', N'PARALLEL_REDO_WORKER_SYNC', N'PARALLEL_REDO_WORKER_WAIT_WORK', N'PREEMPTIVE_OS_FLUSHFILEBUFFERS',
+            N'PREEMPTIVE_XE_GETTARGETSTATE', N'PVS_PREALLOCATE', N'PWAIT_ALL_COMPONENTS_INITIALIZED', N'PWAIT_DIRECTLOGCONSUMER_GETNEXT',
+            N'PWAIT_EXTENSIBILITY_CLEANUP_TASK', N'QDS_ASYNC_QUEUE', N'QDS_CLEANUP_STALE_QUERIES_TASK_MAIN_LOOP_SLEEP', N'QDS_PERSIST_TASK_MAIN_LOOP_SLEEP',
+            N'QDS_SHUTDOWN_QUEUE', N'REDO_THREAD_PENDING_WORK', N'REQUEST_FOR_DEADLOCK_SEARCH', N'RESOURCE_QUEUE',
+            N'SERVER_IDLE_CHECK', N'SLEEP_DBSTARTUP', N'SLEEP_DCOMSTARTUP', N'SLEEP_MASTERDBREADY',
+            N'SLEEP_MASTERMDREADY', N'SLEEP_MASTERUPGRADED', N'SLEEP_MSDBSTARTUP', N'SLEEP_SYSTEMTASK',
+            N'SLEEP_TEMPDBSTARTUP', N'SNI_HTTP_ACCEPT', N'SOS_WORK_DISPATCHER', N'SP_SERVER_DIAGNOSTICS_SLEEP',
+            N'SQLTRACE_BUFFER_FLUSH', N'SQLTRACE_INCREMENTAL_FLUSH_SLEEP', N'SQLTRACE_WAIT_ENTRIES', N'UCS_SESSION_REGISTRATION',
+            N'VDI_CLIENT_OTHER', N'WAIT_FOR_RESULTS', N'WAIT_XTP_CKPT_CLOSE', N'WAIT_XTP_HOST_WAIT',
+            N'WAIT_XTP_OFFLINE_CKPT_NEW_LOG', N'WAIT_XTP_RECOVERY', N'WAITFOR', N'WAITFOR_TASKSHUTDOWN',
+            N'XE_DISPATCHER_JOIN', N'XE_DISPATCHER_WAIT', N'XE_FILE_TARGET_TVF', N'XE_LIVE_TARGET_TVF', N'XE_TIMER_EVENT'
+        )
+        OPTION(RECOMPILE);
+    END; /*End waits ignore*/
+
+    IF @debug = 1
+    BEGIN
+        SELECT
+            table_name = '#ignore_waits',
+            i.*
+        FROM #ignore_waits AS i ORDER BY i.wait_type
+        OPTION(RECOMPILE);
+    END;
+
+    /* First, ensure we're working with the correct collection areas */
+    IF @debug = 1
+    BEGIN
+        RAISERROR('Beginning collection loop for system_health data', 0, 0) WITH NOWAIT;
+    END;
+
+    /* Declare a cursor to process each collection area */
+    SET @collection_cursor =
+        CURSOR
+        LOCAL
+        SCROLL
+        DYNAMIC
+        READ_ONLY
+    FOR
+    SELECT
+        ca.area_name,
+        ca.object_name,
+        ca.temp_table,
+        ca.insert_list
+    FROM @collection_areas AS ca
+    WHERE ca.should_collect = 1
+    AND   ca.is_processed = 0
+    ORDER BY
+        ca.id;
+
+    /*
+    File target collection: read from system_health .xel files on disk
+    Skip this path when using ring_buffer target or on Managed Instance
+    */
+    IF  @mi = 0
+    AND @use_ring_buffer = 0
+    BEGIN
+        /*
+        A pass that filters on one object_name has the filter pushed into
+        the file reader, which skips the other events: about 2 s for a
+        rare event type, and nearly 4 s for the two that fire every
+        minute or five (sp_server_diagnostics_component_result and the
+        scheduler monitor), on a week of files. A pass over a list of
+        names reads every event, 6 to 7 s whatever the list. So read
+        everything in one pass into #xe_events, and copy each type into
+        its own table, only when that replaces three or more passes, or
+        both busy ones. Otherwise keep one pass per event type. The
+        default run used to read the files seven times.
+        */
+        SELECT
+            @event_tables = COUNT_BIG(DISTINCT ca.temp_table)
+        FROM @collection_areas AS ca
+        WHERE ca.should_collect = 1;
+
+        SELECT
+            @busy_event_tables = COUNT_BIG(DISTINCT ca.temp_table)
+        FROM @collection_areas AS ca
+        WHERE ca.should_collect = 1
+        AND   ca.temp_table IN
+              (
+                  N'#sp_server_diagnostics_component_result',
+                  N'#scheduler_monitor'
+              );
+
+        IF @event_tables >= 3
+        OR @busy_event_tables = 2
+        BEGIN
+            SELECT
+                @object_list =
+                    STUFF
+                    (
+                        (
+                            SELECT
+                                N', N''' + ca.object_name + N''''
+                            FROM @collection_areas AS ca
+                            WHERE ca.should_collect = 1
+                            GROUP BY
+                                ca.object_name
+                            ORDER BY
+                                ca.object_name
+                            FOR XML
+                                PATH(N''),
+                                TYPE
+                        ).value(N'./text()[1]', N'nvarchar(max)'),
+                        1,
+                        2,
+                        N''
+                    );
+
+            SET
+                @collection_sql =
+                    REPLACE
+                    (
+                        @one_pass_template,
+                        '{object_list}',
+                        @object_list
+                    );
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Collecting all event types in one pass for dates between %s and %s', 0, 1, @start_date_debug, @end_date_debug) WITH NOWAIT;
+                PRINT @collection_sql;
+                SET STATISTICS XML ON;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @collection_sql,
+                @params,
+                @start_date,
+                @end_date;
+
+            IF @debug = 1
+            BEGIN
+                SET STATISTICS XML OFF;
+            END;
+
+            /* The loop below now copies from #xe_events instead of reading the files */
+            SELECT
+                @sql_template = @copy_template,
+                @one_pass = 1;
+        END;
+
+        OPEN @collection_cursor;
+
+        FETCH NEXT
+        FROM @collection_cursor
+        INTO
+            @area_name,
+            @object_name,
+            @temp_table,
+            @insert_list;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            /* Build the SQL statement for this collection area */
+            SET
+                @collection_sql =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @sql_template,
+                                '{object_name}',
+                                @object_name
+                            ),
+                            '{temp_table}',
+                            @temp_table
+                        ),
+                        '{insert_list}',
+                        @insert_list
+                    );
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Collecting data for area: %s, object: %s, target table: %s', 0, 1, @area_name, @object_name, @temp_table) WITH NOWAIT;
+                PRINT @collection_sql;
+            END;
+
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Executing collection SQL for dates between %s and %s', 0, 0, @start_date_debug, @end_date_debug) WITH NOWAIT;
+                SET STATISTICS XML ON;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @collection_sql,
+                @params,
+                @start_date,
+                @end_date;
+
+            IF @debug = 1
+            BEGIN
+                SET STATISTICS XML OFF;
+            END;
+
+            UPDATE
+                @collection_areas
+            SET
+                is_processed = 1
+            WHERE temp_table = @temp_table
+            AND   should_collect = 1;
+
+            FETCH NEXT
+            FROM @collection_cursor
+            INTO
+                @area_name,
+                @object_name,
+                @temp_table,
+                @insert_list;
+        END;
+
+        /* Each event type has its own copy now */
+        IF @one_pass = 1
+        BEGIN
+            TRUNCATE TABLE #xe_events;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Data collection complete', 0, 0) WITH NOWAIT;
+        END;
+    END; /*End file target collection*/
+
+    /*
+    Ring buffer collection: read from system_health ring_buffer target
+    Used for Managed Instance (always) and on-prem when @use_ring_buffer = 1
+    Faster than file target because it avoids disk I/O
+    */
+    IF @mi = 1
+    OR @use_ring_buffer = 1
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Starting ring_buffer analysis', 0, 0) WITH NOWAIT;
+            RAISERROR('Inserting #x', 0, 0) WITH NOWAIT;
+        END;
+
+        INSERT
+            #x
+        WITH
+            (TABLOCKX)
+        (
+            x
+        )
+        SELECT
+            x =
+                ISNULL
+                (
+                    TRY_CAST(t.target_data AS xml),
+                    CONVERT(xml, N'<event>event</event>')
+                )
+        FROM sys.dm_xe_session_targets AS t
+        JOIN sys.dm_xe_sessions AS s
+          ON s.address = t.event_session_address
+        WHERE s.name = N'system_health'
+        AND   t.target_name = N'ring_buffer'
+        OPTION(RECOMPILE);
+
+        /*
+        The ring buffer target returns about 4 MB of XML at most, oldest
+        events first, and marks the output truncated="1" when it had to
+        leave events out. The ones left out are the newest, so only warn
+        when the window (@end_date, already UTC) reaches past the newest
+        event that was returned.
+        */
+        SELECT
+            @ring_buffer_events = x.x.value('(/RingBufferTarget/@eventCount)[1]', 'integer'),
+            @ring_buffer_shown = x.x.value('count(/RingBufferTarget/event)', 'integer')
+        FROM #x AS x
+        WHERE x.x.exist('/RingBufferTarget[@truncated = "1"]') = 1
+        AND   x.x.exist('(/RingBufferTarget/event/@timestamp)[last()][. < sql:variable("@end_date")]') = 1
+        OPTION(RECOMPILE);
+
+        IF @ring_buffer_shown IS NOT NULL
+        BEGIN
+            IF @mi = 0
+            BEGIN
+                RAISERROR('Warning: the system_health ring buffer output was cut off. It returned %i of its %i events, and the newest events are the ones missing. The event_file target has the full history: run with @use_ring_buffer = 0.', 0, 1, @ring_buffer_shown, @ring_buffer_events) WITH NOWAIT;
+            END;
+            ELSE
+            BEGIN
+                RAISERROR('Warning: the system_health ring buffer output was cut off. It returned %i of its %i events, and the newest events are the ones missing.', 0, 1, @ring_buffer_shown, @ring_buffer_events) WITH NOWAIT;
+            END;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#x, top 100 rows',
+                x.*
+            FROM #x AS x;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting #ring_buffer', 0, 0) WITH NOWAIT;
+        END;
+
+        INSERT
+            #ring_buffer
+        WITH
+            (TABLOCKX)
+        (
+            ring_buffer,
+            event_name
+        )
+        SELECT
+            x = e.x.query('.'),
+            /*
+            Keep the name, so each event type below is a plain filter
+            instead of another pass over every event with exist(@name).
+            */
+            event_name = e.x.value('@name', 'sysname')
+        FROM #x AS x
+        CROSS APPLY x.x.nodes('//event') AS e(x)
+        WHERE 1 = 1
+        AND   e.x.exist('@timestamp[.>= sql:variable("@start_date") and .< sql:variable("@end_date")]') = 1
+        AND   e.x.exist('@name[.= "security_error_ring_buffer_recorded"]') = 0
+        AND   e.x.exist('@name[.= "connectivity_ring_buffer_recorded"]') = 0
+        OPTION(RECOMPILE);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#ring_buffer, top 100 rows',
+                x.*
+            FROM #ring_buffer AS x;
+        END;
+
+        IF  @what_to_check IN ('all', 'waits')
+        AND @skip_waits = 0
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer waits', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #wait_info', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #wait_info
+            WITH
+                (TABLOCKX)
+            (
+                wait_info
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'wait_info'
+            OPTION(RECOMPILE);
+        END;
+        /*
+        'cpu' and 'waits' belong here too: the worker-thread and
+        pending-task sections read this table under 'cpu', and the
+        waits-by-count/duration sections read it under 'waits' — the
+        file-target routing table collects it for both, and this guard
+        has to stay in step or the ring-buffer path silently returns
+        nothing for those checks.
+        */
+        IF @what_to_check IN ('all', 'cpu', 'disk', 'locking', 'system', 'memory', 'waits')
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer sp_server_diagnostics_component_result', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #sp_server_diagnostics_component_result', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #sp_server_diagnostics_component_result
+            WITH
+                (TABLOCKX)
+            (
+                sp_server_diagnostics_component_result
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'sp_server_diagnostics_component_result'
+            OPTION(RECOMPILE);
+        END;
+
+        IF
+        (
+             @what_to_check IN ('all', 'locking')
+         AND @skip_locks = 0
+        )
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer deadlocks', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #xml_deadlock_report', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #xml_deadlock_report
+            WITH
+                (TABLOCKX)
+            (
+                xml_deadlock_report
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'xml_deadlock_report'
+            OPTION(RECOMPILE);
+        END;
+
+        /* Add scheduler_monitor collection for MI */
+        IF @what_to_check IN ('all', 'system', 'cpu')
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer scheduler monitor', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #scheduler_monitor', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #scheduler_monitor
+            WITH
+                (TABLOCKX)
+            (
+                scheduler_monitor
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'scheduler_monitor_system_health_ring_buffer_recorded'
+            OPTION(RECOMPILE);
+        END;
+
+        /* Add error_reported collection for MI */
+        IF @what_to_check IN ('all', 'system')
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer error reported events', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #error_reported', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #error_reported
+            WITH
+                (TABLOCKX)
+            (
+                error_reported
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'error_reported'
+            OPTION(RECOMPILE);
+        END;
+
+        /* Add memory_broker collection for MI */
+        IF @what_to_check IN ('all', 'memory')
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer memory broker events', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #memory_broker', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #memory_broker
+            WITH
+                (TABLOCKX)
+            (
+                memory_broker
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'memory_broker_ring_buffer_recorded'
+            OPTION(RECOMPILE);
+        END;
+
+        /* Add memory node OOM collection for MI */
+        IF @what_to_check IN ('all', 'memory')
+        BEGIN
+            IF @debug = 1
+            BEGIN
+                RAISERROR('Checking ring_buffer memory node OOM events', 0, 0) WITH NOWAIT;
+                RAISERROR('Inserting #memory_node_oom', 0, 0) WITH NOWAIT;
+            END;
+
+            INSERT
+                #memory_node_oom
+            WITH
+                (TABLOCKX)
+            (
+                memory_node_oom
+            )
+            SELECT
+                rb.ring_buffer
+            FROM #ring_buffer AS rb
+            WHERE rb.event_name = N'memory_node_oom_ring_buffer_recorded'
+            OPTION(RECOMPILE);
+        END;
+
+    END; /*End Managed Instance collection*/
+
+    /*
+    Each sp_server_diagnostics_component_result event belongs to one
+    component (SYSTEM, RESOURCE, QUERY_PROCESSING, IO_SUBSYSTEM, EVENTS).
+    Tag every row once so each section below reads only its own events,
+    instead of running an exist() over all of them. component is the
+    event's first data field, so the first text in the event is its
+    name; the @name lookup is the fallback.
+    */
+    UPDATE
+        sdcr
+    SET
+        sdcr.component =
+            CASE
+                WHEN sdcr.sp_server_diagnostics_component_result.value('(/event/data/@name)[1]', 'varchar(30)') = 'component'
+                THEN sdcr.sp_server_diagnostics_component_result.value('(/event/data/text/text())[1]', 'varchar(30)')
+                ELSE sdcr.sp_server_diagnostics_component_result.value('(/event/data[@name="component"]/text/text())[1]', 'varchar(30)')
+            END
+    FROM #sp_server_diagnostics_component_result AS sdcr
+    OPTION(RECOMPILE);
+
+    IF @debug = 1
+    BEGIN
+        SELECT TOP (100)
+            table_name = '#wait_info, top 100 rows',
+            x.*
+        FROM #wait_info AS x;
+
+        SELECT TOP (100)
+            table_name = '#sp_server_diagnostics_component_result, top 100 rows',
+            x.*
+        FROM #sp_server_diagnostics_component_result AS x;
+
+        SELECT TOP (100)
+            table_name = '#xml_deadlock_report, top 100 rows',
+            x.*
+        FROM #xml_deadlock_report AS x;
+
+        SELECT TOP (100)
+            table_name = '#scheduler_monitor, top 100 rows',
+            x.*
+        FROM #scheduler_monitor AS x;
+
+        SELECT TOP (100)
+            table_name = '#error_reported, top 100 rows',
+            x.*
+        FROM #error_reported AS x;
+
+        SELECT TOP (100)
+            table_name = '#memory_broker, top 100 rows',
+            x.*
+        FROM #memory_broker AS x;
+
+        SELECT TOP (100)
+            table_name = '#memory_node_oom, top 100 rows',
+            x.*
+        FROM #memory_node_oom AS x;
+    END;
+
+    /*Parse out the wait_info data*/
+    IF  @what_to_check IN ('all', 'waits')
+    AND @skip_waits = 0
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing queries with significant waits', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    w.x.value('@timestamp', 'datetime2')
+                ),
+            wait_type = w.x.value('(data[@name="wait_type"]/text/text())[1]', 'nvarchar(60)'),
+            duration_ms = CONVERT(bigint, w.x.value('(data[@name="duration"]/value/text())[1]', 'bigint')),
+            signal_duration_ms = CONVERT(bigint, w.x.value('(data[@name="signal_duration"]/value/text())[1]', 'bigint')),
+            wait_resource = w.x.value('(data[@name="wait_resource"]/value/text())[1]', 'nvarchar(256)'),
+            sql_text_pre = w.x.value('(action[@name="sql_text"]/value/text())[1]', 'nvarchar(max)'),
+            session_id = w.x.value('(action[@name="session_id"]/value/text())[1]', 'integer'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN w.x.query('.')
+                END
+        INTO #waits_queries
+        FROM #wait_info AS wi
+        CROSS APPLY wi.wait_info.nodes('//event') AS w(x)
+        WHERE w.x.exist('(action[@name="session_id"]/value/text())[.= 0]') = 0
+        AND   w.x.exist('(action[@name="sql_text"]/value/text())') = 1
+        AND   w.x.exist('(action[@name="sql_text"]/value/text()[contains(upper-case(.), "BACKUP")] )') = 0
+        AND   w.x.exist('(data[@name="duration"]/value/text())[.>= sql:variable("@wait_duration_ms")]') = 1
+        /* Compare the wait type as a value, not one exist() per ignored wait */
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #ignore_waits AS i
+                  WHERE i.wait_type = w.x.value('(data[@name="wait_type"]/text/text())[1]', 'nvarchar(60)')
+              )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Adding query_text to #waits_queries', 0, 0) WITH NOWAIT;
+        END;
+
+        ALTER TABLE #waits_queries
+        ADD query_text AS
+            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                sql_text_pre COLLATE Latin1_General_BIN2,
+            NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+            NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+            NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
+        PERSISTED;
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#waits_queries, top 100 rows',
+                x.*
+            FROM #waits_queries AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* First logging section, queries with significant waits*/
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #waits_queries AS wq
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'waits')
+                            THEN 'waits skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @skip_waits = 1
+                            THEN 'waits skipped, @skip_waits set to 1'
+                            WHEN @what_to_check IN ('all', 'waits')
+                            THEN 'no queries with significant waits found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with a minimum duration of ' +
+                                 RTRIM(@wait_duration_ms) +
+                                 'ms.'
+                            ELSE 'no queries with significant waits found!'
+                        END;
+
+                RAISERROR('No queries with significant waits found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''queries with significant waits'','
+                    END +
+              N'
+                wq.event_time,
+                wq.wait_type,
+                duration_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                wq.duration_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                signal_duration_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                wq.signal_duration_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                wq.wait_resource,
+                query_text =
+                    (
+                        SELECT
+                            [processing-instruction(query)] =
+                                wq.query_text
+                        FOR XML
+                            PATH(N''''),
+                            TYPE
+                    ),
+                wq.session_id
+            FROM #waits_queries AS wq';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_significant_waits, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_significant_waits
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE wq.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                wq.duration_ms DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_significant_waits + N'
+            (
+                event_time,
+                wait_type,
+                duration_ms,
+                signal_duration_ms,
+                wait_resource,
+                query_text,
+                session_id
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+
+        /*Waits by count*/
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing #waits_by_count', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
+            waits = w2.x2.value('@waits', 'bigint'),
+            average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
+            max_wait_time_ms = CONVERT(bigint, w2.x2.value('@maxWaitTime', 'bigint')),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN wi.sp_server_diagnostics_component_result.query('/event')
+                END
+        INTO #topwaits_count
+        FROM #sp_server_diagnostics_component_result AS wi
+        CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('/event/data/value/queryProcessing/topWaits/nonPreemptive/byCount/wait') AS w2(x2)
+        WHERE wi.component = 'QUERY_PROCESSING'
+        /*
+        Compare the wait type as a value: an exist() per ignored wait ran
+        one XQuery for every wait row times every row in #ignore_waits.
+        */
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #ignore_waits AS i
+                  WHERE i.wait_type = w2.x2.value('@waitType', 'nvarchar(60)')
+              )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#topwaits_count, top 100 rows',
+                x.*
+            FROM #topwaits_count AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        SELECT
+            finding = 'waits by count',
+            event_time_rounded =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        '19000101',
+                        tc.event_time
+                    ) / @wait_round_interval_minutes *
+                        @wait_round_interval_minutes,
+                    '19000101'
+                ),
+            tc.wait_type,
+            /*
+            Each system_health snapshot reports the waits, average and
+            max wait time since the server started, so the numbers only
+            grow from one snapshot to the next. Summing waits over a
+            bucket counted the same waits once per snapshot: about 12
+            times over with snapshots every 5 minutes and the default
+            60 minute buckets. MAX gives the count as of the last
+            snapshot in the bucket. The weighted average lands on the
+            since-startup average for the bucket, and MAX gives the
+            since-startup max. NULLIF keeps us safe if every
+            contributing row had waits = 0.
+            */
+            waits = MAX(CONVERT(bigint, tc.waits)),
+            average_wait_time_ms =
+                CONVERT
+                (
+                    bigint,
+                    SUM(CONVERT(decimal(38, 2), tc.average_wait_time_ms) * CONVERT(decimal(38, 2), tc.waits))
+                  / NULLIF(SUM(CONVERT(decimal(38, 2), tc.waits)), 0)
+                ),
+            max_wait_time_ms = CONVERT(bigint, MAX(tc.max_wait_time_ms))
+        INTO #tc
+        FROM #topwaits_count AS tc
+        GROUP BY
+            tc.wait_type,
+            DATEADD
+            (
+                MINUTE,
+                DATEDIFF
+                (
+                    MINUTE,
+                    '19000101',
+                    tc.event_time
+                ) / @wait_round_interval_minutes *
+                    @wait_round_interval_minutes,
+                '19000101'
+            )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /* Waits by count logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #tc AS t
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'waits')
+                            THEN 'waits skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @skip_waits = 1
+                            THEN 'waits skipped, @skip_waits set to 1'
+                            WHEN @what_to_check IN ('all', 'waits')
+                            THEN 'no significant waits found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 '.'
+                            ELSE 'no significant waits found!'
+                        END;
+
+                RAISERROR('No waits by count found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''waits by count'','
+                    END +
+              N'
+                t.event_time_rounded,
+                t.wait_type,
+                waits =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                t.waits
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                average_wait_time_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                t.average_wait_time_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                max_wait_time_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                t.max_wait_time_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    )
+            FROM #tc AS t';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_waits_by_count, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_waits_by_count
+                        ),
+                        '{date_column}',
+                        'event_time_rounded'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE t.event_time_rounded > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                t.event_time_rounded DESC,
+                t.waits DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_waits_by_count + N'
+            (
+                event_time_rounded,
+                wait_type,
+                waits,
+                average_wait_time_ms,
+                max_wait_time_ms
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+
+        /*Grab waits by duration*/
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing waits by duration', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            wait_type = w2.x2.value('@waitType', 'nvarchar(60)'),
+            waits = w2.x2.value('@waits', 'bigint'),
+            average_wait_time_ms = CONVERT(bigint, w2.x2.value('@averageWaitTime', 'bigint')),
+            max_wait_time_ms = CONVERT(bigint, w2.x2.value('@maxWaitTime', 'bigint')),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN wi.sp_server_diagnostics_component_result.query('/event')
+                END
+        INTO #topwaits_duration
+        FROM #sp_server_diagnostics_component_result AS wi
+        CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('/event/data/value/queryProcessing/topWaits/nonPreemptive/byDuration/wait') AS w2(x2)
+        WHERE wi.component = 'QUERY_PROCESSING'
+        AND   w2.x2.exist('@averageWaitTime[.>= sql:variable("@wait_duration_ms")]') = 1
+        /*
+        Compare the wait type as a value: an exist() per ignored wait ran
+        one XQuery for every wait row times every row in #ignore_waits.
+        */
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #ignore_waits AS i
+                  WHERE i.wait_type = w2.x2.value('@waitType', 'nvarchar(60)')
+              )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#topwaits_duration, top 100 rows',
+                x.*
+            FROM #topwaits_duration AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        SELECT
+            finding = 'waits by duration',
+            event_time_rounded =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        '19000101',
+                        td.event_time
+                    ) / @wait_round_interval_minutes *
+                        @wait_round_interval_minutes,
+                    '19000101'
+                ),
+            td.wait_type,
+            /*
+            Same as #tc: each snapshot reports values since the server
+            started, so waits takes MAX, the weighted average lands on
+            the since-startup average for the bucket, and max takes MAX.
+            One row per wait type per bucket. NULLIF keeps us safe if
+            every contributing row had waits = 0.
+            */
+            waits = MAX(CONVERT(bigint, td.waits)),
+            average_wait_time_ms =
+                CONVERT
+                (
+                    bigint,
+                    SUM(CONVERT(decimal(38, 2), td.average_wait_time_ms) * CONVERT(decimal(38, 2), td.waits))
+                  / NULLIF(SUM(CONVERT(decimal(38, 2), td.waits)), 0)
+                ),
+            max_wait_time_ms = CONVERT(bigint, MAX(td.max_wait_time_ms))
+        INTO #td
+        FROM #topwaits_duration AS td
+        GROUP BY
+            td.wait_type,
+            DATEADD
+            (
+                MINUTE,
+                DATEDIFF
+                (
+                    MINUTE,
+                    '19000101',
+                    td.event_time
+                ) / @wait_round_interval_minutes *
+                    @wait_round_interval_minutes,
+                '19000101'
+            )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /* Waits by duration logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #td AS t
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'waits')
+                            THEN 'waits skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @skip_waits = 1
+                            THEN 'waits skipped, @skip_waits set to 1'
+                            WHEN @what_to_check IN ('all', 'waits')
+                            THEN 'no significant waits found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with a minimum average duration of ' +
+                                 RTRIM(@wait_duration_ms) +
+                                 'ms.'
+                            ELSE 'no significant waits found!'
+                        END;
+
+                RAISERROR('No waits by duration', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''waits by duration'','
+                    END +
+              N'
+                t.event_time_rounded,
+                t.wait_type,
+                average_wait_time_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                t.average_wait_time_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                max_wait_time_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                t.max_wait_time_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    )
+            FROM #td AS t';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_waits_by_duration, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_waits_by_duration
+                        ),
+                        '{date_column}',
+                        'event_time_rounded'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE t.event_time_rounded > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                t.event_time_rounded DESC,
+                t.waits DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_waits_by_duration + N'
+            (
+                event_time_rounded,
+                wait_type,
+                average_wait_time_ms,
+                max_wait_time_ms
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END; /*End wait stats*/
+
+    /*Grab IO stuff*/
+    IF @what_to_check IN ('all', 'disk')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing disk stuff', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
+            ioLatchTimeouts = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@ioLatchTimeouts)[1]', 'bigint'),
+            intervalLongIos = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@intervalLongIos)[1]', 'bigint'),
+            totalLongIos = wi.sp_server_diagnostics_component_result.value('(/event/data/value/ioSubsystem/@totalLongIos)[1]', 'bigint'),
+            longestPendingRequests_duration_ms = CONVERT(bigint, w2.x2.value('@duration', 'bigint')),
+            longestPendingRequests_filePath = w2.x2.value('@filePath', 'nvarchar(500)'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN wi.sp_server_diagnostics_component_result.query('/event')
+                END
+        INTO #io
+        FROM #sp_server_diagnostics_component_result AS wi
+        OUTER APPLY wi.sp_server_diagnostics_component_result.nodes('/event/data/value/ioSubsystem/longestPendingRequests/pendingRequest') AS w2(x2)
+        WHERE wi.component = 'IO_SUBSYSTEM'
+        AND  (wi.sp_server_diagnostics_component_result.exist('/event/data[@name="state"]/text[.= "WARNING"]') = @warnings_only OR @warnings_only = 0)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#io, top 100 rows',
+                x.*
+            FROM #io AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        SELECT
+            finding = 'potential io issues',
+            i.event_time,
+            i.state,
+            i.ioLatchTimeouts,
+            i.intervalLongIos,
+            i.totalLongIos,
+            longestPendingRequests_duration_ms =
+                SUM(i.longestPendingRequests_duration_ms),
+            longestPendingRequests_filePath =
+                ISNULL(i.longestPendingRequests_filePath, 'N/A')
+        INTO #i
+        FROM #io AS i
+        WHERE i.longestPendingRequests_duration_ms IS NOT NULL
+        GROUP BY
+            i.event_time,
+            i.state,
+            i.ioLatchTimeouts,
+            i.intervalLongIos,
+            i.totalLongIos,
+            ISNULL(i.longestPendingRequests_filePath, 'N/A')
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /* Potential IO issues logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #i AS i
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'disk')
+                            THEN 'disk skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'disk')
+                            THEN 'no io issues found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no io issues found!'
+                        END;
+                RAISERROR('No io data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''potential io issues'','
+                    END +
+              N'
+                i.event_time,
+                i.state,
+                i.ioLatchTimeouts,
+                i.intervalLongIos,
+                i.totalLongIos,
+                longestPendingRequests_duration_ms =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                i.longestPendingRequests_duration_ms
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                i.longestPendingRequests_filePath
+            FROM #i AS i';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for IO issues */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_io_issues, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_io_issues
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE i.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                i.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_io_issues + N'
+            (
+                event_time,
+                state,
+                ioLatchTimeouts,
+                intervalLongIos,
+                totalLongIos,
+                longestPendingRequests_duration_ms,
+                longestPendingRequests_filePath
+            )'
+                + @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END; /*End disk*/
+
+    /*Grab CPU details*/
+    IF @what_to_check IN ('all', 'cpu')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing CPU stuff', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            name = wi.sp_server_diagnostics_component_result.value('(/event/@name)[1]', 'nvarchar(256)'),
+            component = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="component"]/text/text())[1]', 'nvarchar(256)'),
+            state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
+            maxWorkers = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@maxWorkers)[1]', 'bigint'),
+            workersCreated = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@workersCreated)[1]', 'bigint'),
+            workersIdle = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@workersIdle)[1]', 'bigint'),
+            tasksCompletedWithinInterval = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@tasksCompletedWithinInterval)[1]', 'bigint'),
+            pendingTasks = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@pendingTasks)[1]', 'bigint'),
+            oldestPendingTaskWaitingTime = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@oldestPendingTaskWaitingTime)[1]', 'bigint'),
+            /*
+            How to read the pending task columns: pendingTasks is how many
+            tasks were waiting for a worker thread when the snapshot was
+            taken. pending_user_requests is how many of them were client
+            requests (batches and RPCs, the Process Command entry point).
+            pending_entry_points lists the function each pending task will
+            start in, with its count: the name SQL Server gives it, or
+            module+offset for internal tasks, which stays the same across
+            restarts of one build and can be looked up in that build's
+            public symbols. User requests pending, with a non-zero
+            oldestPendingTaskWaitingTime and workersCreated near
+            maxWorkers, means worker thread starvation (THREADPOOL waits);
+            look at blocking and parallelism in the same snapshot.
+            Internal tasks pending for 0 ms are noise.
+            */
+            pending_user_requests =
+                CONVERT
+                (
+                    bigint,
+                    wi.sp_server_diagnostics_component_result.value
+                    (
+                        'sum(/event/data/value/queryProcessing/pendingTasks/entryPoint[@name = "Process Command"]/@count)',
+                        'float'
+                    )
+                ),
+            pending_entry_points =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ep.entry_point +
+                            N' (' +
+                            CONVERT(nvarchar(20), ep.entry_point_count) +
+                            N')'
+                        FROM
+                        (
+                            SELECT
+                                entry_point =
+                                    ISNULL
+                                    (
+                                        e.e.value('@name', 'sysname'),
+                                        e.e.value('@moduleName', 'sysname') +
+                                        N'+0x' +
+                                        LOWER
+                                        (
+                                            SUBSTRING
+                                            (
+                                                hx.offset_hex,
+                                                PATINDEX('%[^0]%', hx.offset_hex),
+                                                16
+                                            )
+                                        )
+                                    ),
+                                entry_point_count =
+                                    e.e.value('@count', 'bigint')
+                            FROM wi.sp_server_diagnostics_component_result.nodes('/event/data/value/queryProcessing/pendingTasks/entryPoint') AS e(e)
+                            CROSS APPLY
+                            (
+                                /*
+                                The hex attributes can have an odd number of
+                                digits, and xs:hexBinary returns nothing for
+                                those, so pad them to an even length.
+                                */
+                                SELECT
+                                    image_base =
+                                        e.e.value
+                                        (
+                                            '
+                                            for $h in substring(string((@imageBase)[1]), 3)[. != ""]
+                                            return xs:hexBinary(if (string-length($h) mod 2 = 1) then concat("0", $h) else $h)
+                                            ',
+                                            'varbinary(8)'
+                                        ),
+                                    address =
+                                        e.e.value
+                                        (
+                                            '
+                                            for $h in substring(string((@address)[1]), 3)[. != ""]
+                                            return xs:hexBinary(if (string-length($h) mod 2 = 1) then concat("0", $h) else $h)
+                                            ',
+                                            'varbinary(8)'
+                                        )
+                            ) AS hp
+                            CROSS APPLY
+                            (
+                                SELECT
+                                    offset_hex =
+                                        CONVERT
+                                        (
+                                            varchar(16),
+                                            CONVERT
+                                            (
+                                                varbinary(8),
+                                                CONVERT(bigint, hp.address) - CONVERT(bigint, hp.image_base)
+                                            ),
+                                            2
+                                        )
+                            ) AS hx
+                        ) AS ep
+                        ORDER BY
+                            ep.entry_point_count DESC,
+                            ep.entry_point
+                        FOR XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                ),
+            hasUnresolvableDeadlockOccurred = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@hasUnresolvableDeadlockOccurred)[1]', 'bit'),
+            hasDeadlockedSchedulersOccurred = wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@hasDeadlockedSchedulersOccurred)[1]', 'bit'),
+            didBlockingOccur = wi.sp_server_diagnostics_component_result.exist('/event/data/value/queryProcessing/blockingTasks/blocked-process-report'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN wi.sp_server_diagnostics_component_result.query('/event')
+                END
+        INTO #scheduler_details
+        FROM #sp_server_diagnostics_component_result AS wi
+        WHERE wi.component = 'QUERY_PROCESSING'
+        AND  (wi.sp_server_diagnostics_component_result.exist('/event/data[@name="state"]/text[.= "WARNING"]') = @warnings_only OR @warnings_only = 0)
+        /* Threshold is honored whether or not @warnings_only is set — the
+           parameter documents "minimum pending tasks to display" and the
+           previous `OR @warnings_only = 0` short-circuit silently ignored
+           the user-supplied value whenever warnings-only was off. */
+        AND   wi.sp_server_diagnostics_component_result.value('(/event/data/value/queryProcessing/@pendingTasks)[1]', 'bigint') >= @pending_task_threshold
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#scheduler_details, top 100 rows',
+                x.*
+            FROM #scheduler_details AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+    END;
+
+    /* CPU task details logging section */
+    IF @what_to_check IN ('all', 'cpu')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing scheduler stuff', 0, 0) WITH NOWAIT;
+        END;
+
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #scheduler_details AS sd
+        )
+        BEGIN
+            IF @log_to_table = 0
+                BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'cpu')
+                            THEN 'cpu skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'cpu')
+                            THEN 'no cpu issues found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no cpu issues found!'
+                        END;
+
+                RAISERROR('No scheduler data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+                SELECT
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N''
+                            ELSE N'finding = ''cpu task details'','
+                        END +
+                  N'
+                    sd.event_time,
+                    sd.state,
+                    sd.maxWorkers,
+                    sd.workersCreated,
+                    sd.workersIdle,
+                    sd.tasksCompletedWithinInterval,
+                    sd.pendingTasks,
+                    sd.oldestPendingTaskWaitingTime,
+                    sd.pending_user_requests,
+                    sd.pending_entry_points,
+                    sd.hasUnresolvableDeadlockOccurred,
+                    sd.hasDeadlockedSchedulersOccurred,
+                    sd.didBlockingOccur
+                FROM #scheduler_details AS sd';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for CPU task details */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_cpu_tasks, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_cpu_tasks
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE sd.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                sd.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+                INSERT INTO
+                    ' + @log_table_cpu_tasks + N'
+                (
+                    event_time,
+                    state,
+                    maxWorkers,
+                    workersCreated,
+                    workersIdle,
+                    tasksCompletedWithinInterval,
+                    pendingTasks,
+                    oldestPendingTaskWaitingTime,
+                    pending_user_requests,
+                    pending_entry_points,
+                    hasUnresolvableDeadlockOccurred,
+                    hasDeadlockedSchedulersOccurred,
+                    didBlockingOccur
+                )' +
+                    @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END;/*End CPU*/
+
+    /*Grab memory details*/
+    IF @what_to_check IN ('all', 'memory')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing memory stuff', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    s.sp_server_diagnostics_component_result.value('(//@timestamp)[1]', 'datetime2')
+                ),
+            lastNotification = r.c.value('@lastNotification', 'varchar(128)'),
+            outOfMemoryExceptions = r.c.value('@outOfMemoryExceptions', 'bigint'),
+            isAnyPoolOutOfMemory = r.c.value('@isAnyPoolOutOfMemory', 'bit'),
+            processOutOfMemoryPeriod = r.c.value('@processOutOfMemoryPeriod', 'bigint'),
+            available_physical_memory_gb = CONVERT(bigint, mr.available_physical_memory / 1024 / 1024 / 1024),
+            available_virtual_memory_gb = CONVERT(bigint, mr.available_virtual_memory / 1024 / 1024 / 1024),
+            available_paging_file_gb = CONVERT(bigint, mr.available_paging_file / 1024 / 1024 / 1024),
+            working_set_gb = CONVERT(bigint, mr.working_set / 1024 / 1024 / 1024),
+            percent_of_committed_memory_in_ws = mr.percent_of_committed_memory_in_ws,
+            page_faults = mr.page_faults,
+            system_physical_memory_high = mr.system_physical_memory_high,
+            system_physical_memory_low = mr.system_physical_memory_low,
+            process_physical_memory_low = mr.process_physical_memory_low,
+            process_virtual_memory_low = mr.process_virtual_memory_low,
+            vm_reserved_gb = CONVERT(bigint, mr.vm_reserved / 1024 / 1024),
+            vm_committed_gb = CONVERT(bigint, mr.vm_committed / 1024 / 1024),
+            locked_pages_allocated = mr.locked_pages_allocated,
+            large_pages_allocated = mr.large_pages_allocated,
+            emergency_memory_gb = CONVERT(bigint, mr.emergency_memory / 1024 / 1024),
+            emergency_memory_in_use_gb = CONVERT(bigint, mr.emergency_memory_in_use / 1024 / 1024),
+            target_committed_gb = CONVERT(bigint, mr.target_committed / 1024 / 1024),
+            current_committed_gb = CONVERT(bigint, mr.current_committed / 1024 / 1024),
+            pages_allocated = mr.pages_allocated,
+            pages_reserved = mr.pages_reserved,
+            pages_free = mr.pages_free,
+            pages_in_use = mr.pages_in_use,
+            page_alloc_potential = mr.page_alloc_potential,
+            numa_growth_phase = mr.numa_growth_phase,
+            last_oom_factor = mr.last_oom_factor,
+            last_os_error = mr.last_os_error,
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN r.c.query('.')
+                END
+        INTO #memory
+        FROM #sp_server_diagnostics_component_result AS s
+        CROSS APPLY s.sp_server_diagnostics_component_result.nodes('/event/data/value/resource') AS r(c)
+        OUTER APPLY
+        (
+            /*
+            Each entry used to be its own //memoryReport/entry[@description]
+            search of the whole event, 26 of them per row. Shred the
+            entries once and PIVOT them by description instead.
+            Descriptions are unique within an event, so MAX returns the
+            same value the [1] did, and only the 26 values we read are
+            converted.
+            */
+            SELECT
+                available_physical_memory = CONVERT(bigint, p.[Available Physical Memory]),
+                available_virtual_memory = CONVERT(bigint, p.[Available Virtual Memory]),
+                available_paging_file = CONVERT(bigint, p.[Available Paging File]),
+                working_set = CONVERT(bigint, p.[Working Set]),
+                percent_of_committed_memory_in_ws = CONVERT(bigint, p.[Percent of Committed Memory in WS]),
+                page_faults = CONVERT(bigint, p.[Page Faults]),
+                system_physical_memory_high = CONVERT(bigint, p.[System physical memory high]),
+                system_physical_memory_low = CONVERT(bigint, p.[System physical memory low]),
+                process_physical_memory_low = CONVERT(bigint, p.[Process physical memory low]),
+                process_virtual_memory_low = CONVERT(bigint, p.[Process virtual memory low]),
+                vm_reserved = CONVERT(bigint, p.[VM Reserved]),
+                vm_committed = CONVERT(bigint, p.[VM Committed]),
+                locked_pages_allocated = CONVERT(bigint, p.[Locked Pages Allocated]),
+                large_pages_allocated = CONVERT(bigint, p.[Large Pages Allocated]),
+                emergency_memory = CONVERT(bigint, p.[Emergency Memory]),
+                emergency_memory_in_use = CONVERT(bigint, p.[Emergency Memory In Use]),
+                target_committed = CONVERT(bigint, p.[Target Committed]),
+                current_committed = CONVERT(bigint, p.[Current Committed]),
+                pages_allocated = CONVERT(bigint, p.[Pages Allocated]),
+                pages_reserved = CONVERT(bigint, p.[Pages Reserved]),
+                pages_free = CONVERT(bigint, p.[Pages Free]),
+                pages_in_use = CONVERT(bigint, p.[Pages In Use]),
+                page_alloc_potential = CONVERT(bigint, p.[Page Alloc Potential]),
+                numa_growth_phase = CONVERT(bigint, p.[NUMA Growth Phase]),
+                last_oom_factor = CONVERT(bigint, p.[Last OOM Factor]),
+                last_os_error = CONVERT(bigint, p.[Last OS Error])
+            FROM
+            (
+                SELECT
+                    description = en.e.value('@description', 'nvarchar(128)'),
+                    value = en.e.value('@value', 'nvarchar(30)')
+                FROM r.c.nodes('memoryReport/entry') AS en(e)
+            ) AS e
+            PIVOT
+            (
+                MAX(e.value)
+                FOR e.description IN
+                (
+                    [Available Physical Memory],
+                    [Available Virtual Memory],
+                    [Available Paging File],
+                    [Working Set],
+                    [Percent of Committed Memory in WS],
+                    [Page Faults],
+                    [System physical memory high],
+                    [System physical memory low],
+                    [Process physical memory low],
+                    [Process virtual memory low],
+                    [VM Reserved],
+                    [VM Committed],
+                    [Locked Pages Allocated],
+                    [Large Pages Allocated],
+                    [Emergency Memory],
+                    [Emergency Memory In Use],
+                    [Target Committed],
+                    [Current Committed],
+                    [Pages Allocated],
+                    [Pages Reserved],
+                    [Pages Free],
+                    [Pages In Use],
+                    [Page Alloc Potential],
+                    [NUMA Growth Phase],
+                    [Last OOM Factor],
+                    [Last OS Error]
+                )
+            ) AS p
+        ) AS mr
+        WHERE s.component = 'RESOURCE'
+        AND  (r.c.exist('@lastNotification[.= "RESOURCE_MEMPHYSICAL_LOW"]') = @warnings_only OR @warnings_only = 0)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#memory, top 100 rows',
+                x.*
+            FROM #memory AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* Memory conditions logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #memory AS m
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'memory')
+                            THEN 'memory skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'memory')
+                            THEN 'no memory issues found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no memory issues found!'
+                        END;
+
+                RAISERROR('No memory condition data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''memory conditions'','
+                    END +
+              N'm.event_time,
+                m.lastNotification,
+                m.outOfMemoryExceptions,
+                m.isAnyPoolOutOfMemory,
+                m.processOutOfMemoryPeriod,
+                m.available_physical_memory_gb,
+                m.available_virtual_memory_gb,
+                m.available_paging_file_gb,
+                m.working_set_gb,
+                m.percent_of_committed_memory_in_ws,
+                m.page_faults,
+                m.system_physical_memory_high,
+                m.system_physical_memory_low,
+                m.process_physical_memory_low,
+                m.process_virtual_memory_low,
+                m.vm_reserved_gb,
+                m.vm_committed_gb,
+                m.locked_pages_allocated,
+                m.large_pages_allocated,
+                m.emergency_memory_gb,
+                m.emergency_memory_in_use_gb,
+                m.target_committed_gb,
+                m.current_committed_gb,
+                m.pages_allocated,
+                m.pages_reserved,
+                m.pages_free,
+                m.pages_in_use,
+                m.page_alloc_potential,
+                m.numa_growth_phase,
+                m.last_oom_factor,
+                m.last_os_error
+            FROM #memory AS m';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for memory conditions */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_memory_conditions, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_memory_conditions
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE m.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                m.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_memory_conditions + N'
+            (
+                event_time,
+                lastNotification,
+                outOfMemoryExceptions,
+                isAnyPoolOutOfMemory,
+                processOutOfMemoryPeriod,
+                available_physical_memory_gb,
+                available_virtual_memory_gb,
+                available_paging_file_gb,
+                working_set_gb,
+                percent_of_committed_memory_in_ws,
+                page_faults,
+                system_physical_memory_high,
+                system_physical_memory_low,
+                process_physical_memory_low,
+                process_virtual_memory_low,
+                vm_reserved_gb,
+                vm_committed_gb,
+                locked_pages_allocated,
+                large_pages_allocated,
+                emergency_memory_gb,
+                emergency_memory_in_use_gb,
+                target_committed_gb,
+                current_committed_gb,
+                pages_allocated,
+                pages_reserved,
+                pages_free,
+                pages_in_use,
+                page_alloc_potential,
+                numa_growth_phase,
+                last_oom_factor,
+                last_os_error
+            )'
+            +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END; /*End memory*/
+
+    /*Parse memory broker data*/
+    IF @what_to_check IN ('all', 'memory')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing memory broker data', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    w.x.value('@timestamp', 'datetime2')
+                ),
+            broker_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
+            pool_metadata_id = w.x.value('(data[@name="pool_metadata_id"]/value)[1]', 'bigint'),
+            delta_time = w.x.value('(data[@name="delta_time"]/value)[1]', 'bigint'),
+            memory_ratio = w.x.value('(data[@name="memory_ratio"]/value)[1]', 'bigint'),
+            new_target = w.x.value('(data[@name="new_target"]/value)[1]', 'bigint'),
+            overall = w.x.value('(data[@name="overall"]/value)[1]', 'bigint'),
+            rate = w.x.value('(data[@name="rate"]/value)[1]', 'bigint'),
+            currently_predicated = w.x.value('(data[@name="currently_predicated"]/value)[1]', 'bigint'),
+            currently_allocated = w.x.value('(data[@name="currently_allocated"]/value)[1]', 'bigint'),
+            previously_allocated = w.x.value('(data[@name="previously_allocated"]/value)[1]', 'bigint'),
+            broker = w.x.value('(data[@name="broker"]/value)[1]', 'nvarchar(256)'),
+            notification = w.x.value('(data[@name="notification"]/value)[1]', 'nvarchar(256)'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN w.x.query('.')
+                END
+        INTO #memory_broker_info
+        FROM #memory_broker AS mb
+        CROSS APPLY mb.memory_broker.nodes('//event') AS w(x)
+        WHERE (w.x.exist('(data[@name="notification"]/value[.= "RESOURCE_MEMPHYSICAL_LOW"])') = @warnings_only OR @warnings_only = 0)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#memory_broker_info, top 100 rows',
+                x.*
+            FROM #memory_broker_info AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* Memory broker notifications logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #memory_broker_info AS mbi
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'memory')
+                            THEN 'memory broker skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'memory')
+                            THEN 'no memory pressure events found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no memory pressure events found!'
+                        END;
+
+                RAISERROR('No memory broker data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query for memory broker notifications */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'mbi.event_time,
+                mbi.broker_id,
+                mbi.pool_metadata_id,
+                mbi.delta_time,
+                mbi.memory_ratio,
+                mbi.new_target,
+                mbi.overall,
+                mbi.rate,
+                mbi.currently_predicated,
+                mbi.currently_allocated,
+                mbi.previously_allocated,
+                mbi.broker,
+                mbi.notification'
+                        ELSE N'finding = ''memory broker notifications'',
+                mbi.event_time,
+                mbi.broker_id,
+                mbi.pool_metadata_id,
+                mbi.delta_time,
+                mbi.memory_ratio,
+                new_target_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mbi.new_target / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                overall_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mbi.overall / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                mbi.rate,
+                currently_predicated_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mbi.currently_predicated / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                currently_allocated_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mbi.currently_allocated / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                previously_allocated_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mbi.previously_allocated / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                mbi.broker,
+                mbi.notification'
+                    END +
+              N'
+            FROM #memory_broker_info AS mbi';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for memory broker */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_memory_broker, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_memory_broker
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE mbi.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                mbi.event_time DESC,
+                mbi.broker_id,
+                mbi.pool_metadata_id,
+                mbi.notification
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO '
+                + @log_table_memory_broker + N'
+            (
+                event_time,
+                broker_id,
+                pool_metadata_id,
+                delta_time,
+                memory_ratio,
+                new_target,
+                overall,
+                rate,
+                currently_predicated,
+                currently_allocated,
+                previously_allocated,
+                broker,
+                notification
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END; /*End memory broker analysis*/
+
+    /*Parse memory node OOM data*/
+    IF @what_to_check IN ('all', 'memory')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing memory node OOM data', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    w.x.value('@timestamp', 'datetime2')
+                ),
+            node_id = w.x.value('(data[@name="id"]/value)[1]', 'bigint'),
+            memory_node_id = w.x.value('(data[@name="memory_node_id"]/value)[1]', 'bigint'),
+            memory_utilization_pct = w.x.value('(data[@name="memory_utilization_pct"]/value)[1]', 'bigint'),
+            total_physical_memory_kb = w.x.value('(data[@name="total_physical_memory_kb"]/value)[1]', 'bigint'),
+            available_physical_memory_kb = w.x.value('(data[@name="available_physical_memory_kb"]/value)[1]', 'bigint'),
+            total_page_file_kb = w.x.value('(data[@name="total_page_file_kb"]/value)[1]', 'bigint'),
+            available_page_file_kb = w.x.value('(data[@name="available_page_file_kb"]/value)[1]', 'bigint'),
+            total_virtual_address_space_kb = w.x.value('(data[@name="total_virtual_address_space_kb"]/value)[1]', 'bigint'),
+            available_virtual_address_space_kb = w.x.value('(data[@name="available_virtual_address_space_kb"]/value)[1]', 'bigint'),
+            target_kb = w.x.value('(data[@name="target_kb"]/value)[1]', 'bigint'),
+            reserved_kb = w.x.value('(data[@name="reserved_kb"]/value)[1]', 'bigint'),
+            committed_kb = w.x.value('(data[@name="committed_kb"]/value)[1]', 'bigint'),
+            shared_committed_kb = w.x.value('(data[@name="shared_committed_kb"]/value)[1]', 'numeric(38,0)'),
+            awe_kb = w.x.value('(data[@name="awe_kb"]/value)[1]', 'bigint'),
+            pages_kb = w.x.value('(data[@name="pages_kb"]/value)[1]', 'bigint'),
+            failure_type = w.x.value('(data[@name="failure"]/text)[1]', 'nvarchar(256)'),
+            failure_value = w.x.value('(data[@name="failure"]/value)[1]', 'bigint'),
+            resources = w.x.value('(data[@name="resources"]/value)[1]', 'bigint'),
+            factor_text = w.x.value('(data[@name="factor"]/text)[1]', 'nvarchar(256)'),
+            factor_value = w.x.value('(data[@name="factor"]/value)[1]', 'bigint'),
+            last_error = w.x.value('(data[@name="last_error"]/value)[1]', 'bigint'),
+            pool_metadata_id = w.x.value('(data[@name="pool_metadata_id"]/value)[1]', 'bigint'),
+            is_process_in_job = w.x.value('(data[@name="is_process_in_job"]/value)[1]', 'nvarchar(10)'),
+            is_system_physical_memory_high = w.x.value('(data[@name="is_system_physical_memory_high"]/value)[1]', 'nvarchar(10)'),
+            is_system_physical_memory_low = w.x.value('(data[@name="is_system_physical_memory_low"]/value)[1]', 'nvarchar(10)'),
+            is_process_physical_memory_low = w.x.value('(data[@name="is_process_physical_memory_low"]/value)[1]', 'nvarchar(10)'),
+            is_process_virtual_memory_low = w.x.value('(data[@name="is_process_virtual_memory_low"]/value)[1]', 'nvarchar(10)'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN w.x.query('.')
+                END
+        INTO #memory_node_oom_info
+        FROM #memory_node_oom AS mno
+        CROSS APPLY mno.memory_node_oom.nodes('//event') AS w(x)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#memory_node_oom_info, top 100 rows',
+                x.*
+            FROM #memory_node_oom_info AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* Memory node OOM events logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #memory_node_oom_info AS mnoi
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'memory')
+                            THEN 'memory node OOM skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'memory')
+                            THEN 'no memory node OOM events found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 '.'
+                            ELSE 'no memory node OOM events found!'
+                        END;
+
+                RAISERROR('No memory oom data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query for memory node OOM events */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N'mnoi.event_time,
+                mnoi.node_id,
+                mnoi.memory_node_id,
+                mnoi.memory_utilization_pct,
+                mnoi.total_physical_memory_kb,
+                mnoi.available_physical_memory_kb,
+                mnoi.total_page_file_kb,
+                mnoi.available_page_file_kb,
+                mnoi.total_virtual_address_space_kb,
+                mnoi.available_virtual_address_space_kb,
+                mnoi.target_kb,
+                mnoi.reserved_kb,
+                mnoi.committed_kb,
+                mnoi.shared_committed_kb,
+                mnoi.awe_kb,
+                mnoi.pages_kb,
+                mnoi.failure_type,
+                mnoi.failure_value,
+                mnoi.resources,
+                mnoi.factor_text,
+                mnoi.factor_value,
+                mnoi.last_error,
+                mnoi.pool_metadata_id,
+                mnoi.is_process_in_job,
+                mnoi.is_system_physical_memory_high,
+                mnoi.is_system_physical_memory_low,
+                mnoi.is_process_physical_memory_low,
+                mnoi.is_process_virtual_memory_low'
+                        ELSE N'finding = ''memory node OOM events'',
+                mnoi.event_time,
+                mnoi.node_id,
+                mnoi.memory_node_id,
+                mnoi.memory_utilization_pct,
+                total_physical_memory_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.total_physical_memory_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                available_physical_memory_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.available_physical_memory_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                total_page_file_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.total_page_file_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                available_page_file_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.available_page_file_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                target_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.target_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                reserved_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.reserved_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                committed_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.committed_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                shared_committed_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.shared_committed_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                awe_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.awe_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                pages_gb =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                mnoi.pages_kb / 1024.0 / 1024.0
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                mnoi.failure_type,
+                mnoi.failure_value,
+                mnoi.resources,
+                mnoi.factor_text,
+                mnoi.factor_value,
+                mnoi.last_error,
+                mnoi.pool_metadata_id,
+                mnoi.is_process_in_job,
+                mnoi.is_system_physical_memory_high,
+                mnoi.is_system_physical_memory_low,
+                mnoi.is_process_physical_memory_low,
+                mnoi.is_process_virtual_memory_low'
+                    END +
+              N'
+            FROM #memory_node_oom_info AS mnoi';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for memory node OOM */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_memory_node_oom, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_memory_node_oom
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+            WHERE mnoi.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+            ORDER BY
+                mnoi.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_memory_node_oom + N'
+            (
+                event_time,
+                node_id,
+                memory_node_id,
+                memory_utilization_pct,
+                total_physical_memory_kb,
+                available_physical_memory_kb,
+                total_page_file_kb,
+                available_page_file_kb,
+                total_virtual_address_space_kb,
+                available_virtual_address_space_kb,
+                target_kb,
+                reserved_kb,
+                committed_kb,
+                shared_committed_kb,
+                awe_kb,
+                pages_kb,
+                failure_type,
+                failure_value,
+                resources,
+                factor_text,
+                factor_value,
+                last_error,
+                pool_metadata_id,
+                is_process_in_job,
+                is_system_physical_memory_high,
+                is_system_physical_memory_low,
+                is_process_physical_memory_low,
+                is_process_virtual_memory_low
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END; /*End memory node OOM analysis*/
+
+    /*Grab health stuff*/
+    IF @what_to_check IN ('all', 'system')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing system stuff', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            state = wi.sp_server_diagnostics_component_result.value('(/event/data[@name="state"]/text/text())[1]', 'nvarchar(256)'),
+            spinlockBackoffs = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@spinlockBackoffs)[1]', 'bigint'),
+            sickSpinlockType = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@sickSpinlockType)[1]', 'nvarchar(256)'),
+            sickSpinlockTypeAfterAv = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@sickSpinlockTypeAfterAv)[1]', 'nvarchar(256)'),
+            latchWarnings = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@latchWarnings)[1]', 'bigint'),
+            isAccessViolationOccurred = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@isAccessViolationOccurred)[1]', 'bigint'),
+            writeAccessViolationCount = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@writeAccessViolationCount)[1]', 'bigint'),
+            totalDumpRequests = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@totalDumpRequests)[1]', 'bigint'),
+            intervalDumpRequests = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@intervalDumpRequests)[1]', 'bigint'),
+            nonYieldingTasksReported = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@nonYieldingTasksReported)[1]', 'bigint'),
+            pageFaults = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@pageFaults)[1]', 'bigint'),
+            systemCpuUtilization = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@systemCpuUtilization)[1]', 'bigint'),
+            sqlCpuUtilization = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@sqlCpuUtilization)[1]', 'bigint'),
+            BadPagesDetected = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@BadPagesDetected)[1]', 'bigint'),
+            BadPagesFixed = wi.sp_server_diagnostics_component_result.value('(/event/data/value/system/@BadPagesFixed)[1]', 'bigint'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN wi.sp_server_diagnostics_component_result.query('/event')
+                END
+        INTO #health
+        FROM #sp_server_diagnostics_component_result AS wi
+        WHERE wi.component = 'SYSTEM'
+        AND  (wi.sp_server_diagnostics_component_result.exist('/event/data[@name="state"]/text[.= "WARNING"]') = @warnings_only OR @warnings_only = 0)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#health, top 100 rows',
+                x.*
+            FROM #health AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* Overall system health logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #health AS h
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'system')
+                            THEN 'system health skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'system')
+                            THEN 'no system health issues found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no system health issues found!'
+                        END;
+
+                RAISERROR('No system health data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''overall system health'','
+                    END +
+              N'
+                h.event_time,
+                h.state,
+                h.spinlockBackoffs,
+                h.sickSpinlockType,
+                h.sickSpinlockTypeAfterAv,
+                h.latchWarnings,
+                h.isAccessViolationOccurred,
+                h.writeAccessViolationCount,
+                h.totalDumpRequests,
+                h.intervalDumpRequests,
+                h.nonYieldingTasksReported,
+                h.pageFaults,
+                h.systemCpuUtilization,
+                h.sqlCpuUtilization,
+                h.BadPagesDetected,
+                h.BadPagesFixed
+            FROM #health AS h';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for system health */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_system_health, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_system_health
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql = @dsql + N'
+            WHERE h.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql = @dsql + N'
+            ORDER BY
+                h.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_system_health + N'
+            (
+                event_time,
+                state,
+                spinlockBackoffs,
+                sickSpinlockType,
+                sickSpinlockTypeAfterAv,
+                latchWarnings,
+                isAccessViolationOccurred,
+                writeAccessViolationCount,
+                totalDumpRequests,
+                intervalDumpRequests,
+                nonYieldingTasksReported,
+                pageFaults,
+                systemCpuUtilization,
+                sqlCpuUtilization,
+                BadPagesDetected,
+                BadPagesFixed
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+    END; /*End system*/
+
+    /*Parse scheduler monitor data*/
+    IF @what_to_check IN ('all', 'system', 'cpu')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing scheduler monitor data', 0, 0) WITH NOWAIT;
+        END;
+
+        /*
+        The scheduler_monitor_system_health_ring_buffer_recorded event
+        is a utilization sample, not a per-scheduler status record. Its
+        data fields are process_utilization (SQL Server's CPU%),
+        system_idle (idle CPU%), memory_utilization (percent of
+        committed memory in the working set — 100 is healthy, low means
+        the working set got trimmed), page_faults, and
+        working_set_delta (bytes). The previous version of this section
+        parsed scheduler_id / status / is_online and friends, which
+        this event has never carried — every column came back NULL,
+        and its WARNING filter matched nothing, ever.
+
+        A sample is a warning when SQL Server's CPU is pinned, when
+        other processes are eating half the box, or when the working
+        set has been cut down — the classic external memory pressure
+        signal.
+        */
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    sm.scheduler_monitor.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            sql_cpu_utilization = v.sql_cpu_utilization,
+            other_process_cpu =
+                (100 - v.sql_cpu_utilization - v.system_idle),
+            system_idle = v.system_idle,
+            memory_utilization = v.memory_utilization,
+            page_faults = v.page_faults,
+            working_set_delta_mb = v.working_set_delta_mb,
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN sm.scheduler_monitor.query('/event')
+                END
+        INTO #scheduler_issues
+        FROM #scheduler_monitor AS sm
+        OUTER APPLY
+        (
+            /*
+            One pass over the event's data elements, PIVOTed by name. A
+            separate (data[@name="..."]/value)[1] per column walked all
+            ten data elements again for each of the five columns.
+            */
+            SELECT
+                sql_cpu_utilization = CONVERT(integer, p.process_utilization),
+                system_idle = CONVERT(integer, p.system_idle),
+                memory_utilization = CONVERT(integer, p.memory_utilization),
+                page_faults = CONVERT(bigint, p.page_faults),
+                working_set_delta_mb =
+                    CONVERT
+                    (
+                        decimal(19, 2),
+                        CONVERT(bigint, p.working_set_delta) / 1048576.
+                    )
+            FROM
+            (
+                SELECT
+                    name = dt.d.value('@name', 'nvarchar(60)'),
+                    value = dt.d.value('(value/text())[1]', 'nvarchar(30)')
+                FROM sm.scheduler_monitor.nodes('/event/data') AS dt(d)
+            ) AS d
+            PIVOT
+            (
+                MAX(d.value)
+                FOR d.name IN
+                (
+                    process_utilization,
+                    system_idle,
+                    memory_utilization,
+                    page_faults,
+                    working_set_delta
+                )
+            ) AS p
+        ) AS v
+        WHERE
+        (
+             @warnings_only = 0
+          OR v.sql_cpu_utilization >= 90
+          OR (100 - v.sql_cpu_utilization - v.system_idle) >= 50
+          OR v.memory_utilization <= 50
+        )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#scheduler_issues, top 100 rows',
+                x.*
+            FROM #scheduler_issues AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* Scheduler monitor issues logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #scheduler_issues AS si
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'system', 'cpu')
+                            THEN 'scheduler monitoring skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'system', 'cpu')
+                            THEN 'no scheduler issues found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no scheduler issues found!'
+                        END;
+
+                RAISERROR('No scheduler issues data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''scheduler monitor health'','
+                    END +
+              N'
+                si.event_time,
+                si.sql_cpu_utilization,
+                si.other_process_cpu,
+                si.system_idle,
+                si.memory_utilization,
+                page_faults =
+                    REPLACE
+                    (
+                        CONVERT
+                        (
+                            nvarchar(30),
+                            CONVERT
+                            (
+                                money,
+                                si.page_faults
+                            ),
+                            1
+                        ),
+                    N''.00'',
+                    N''''
+                    ),
+                si.working_set_delta_mb
+            FROM #scheduler_issues AS si';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for scheduler issues */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_scheduler_issues, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_scheduler_issues
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql = @dsql + N'
+            WHERE si.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql = @dsql + N'
+            ORDER BY
+                si.event_time DESC
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_scheduler_issues + N'
+            (
+                event_time,
+                sql_cpu_utilization,
+                other_process_cpu,
+                system_idle,
+                memory_utilization,
+                page_faults,
+                working_set_delta_mb
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+
+    END; /*End scheduler monitor analysis*/
+
+    /*Parse error_reported data*/
+    IF @what_to_check IN ('all', 'system')
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing error_reported data', 0, 0) WITH NOWAIT;
+        END;
+
+        INSERT
+            #ignore_errors
+        (
+            error_number
+        )
+        VALUES
+            (17830),
+            (18056);
+
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    w.x.value('@timestamp', 'datetime2')
+                ),
+            error_number = w.x.value('(data[@name="error_number"]/value)[1]', 'integer'),
+            severity = w.x.value('(data[@name="severity"]/value)[1]', 'integer'),
+            state = w.x.value('(data[@name="state"]/value)[1]', 'integer'),
+            message = w.x.value('(data[@name="message"]/value)[1]', 'nvarchar(max)'),
+            /*
+            database_id rides on error_reported as an ACTION, not a
+            data element — reading the data axis returns NULL for every
+            event, which blanked these two columns for all severe
+            errors. session_id further up reads the action axis the
+            same way. DB_NAME(0) returns the current database, so
+            errors raised outside any database (database_id 0) were
+            labeled with the caller's database; NULLIF leaves them NULL.
+            */
+            database_name = DB_NAME(NULLIF(w.x.value('(action[@name="database_id"]/value)[1]', 'integer'), 0)),
+            database_id = w.x.value('(action[@name="database_id"]/value)[1]', 'integer'),
+            /* Only the @debug output reads this XML copy */
+            xml =
+                CASE
+                    WHEN @debug = 1
+                    THEN w.x.query('.')
+                END
+        INTO #error_info
+        FROM #error_reported AS er
+        CROSS APPLY er.error_reported.nodes('//event') AS w(x)
+        WHERE w.x.exist('(data[@name="severity"]/value)[. >= 16]') = 1
+        AND (@warnings_only = 0 OR w.x.exist('(data[@name="severity"]/value)[. >= 19]') = 1)
+        AND NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #ignore_errors AS ie
+            WHERE w.x.value('(data[@name="error_number"]/value)[1]', 'integer') = ie.error_number
+        )
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#error_info, top 100 rows',
+                x.*
+            FROM #error_info AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /* Severe errors reported logging section */
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #error_info AS ei
+        )
+        BEGIN
+            IF @log_to_table = 0
+            BEGIN
+                /* No results logic, only return if not logging */
+                SELECT
+                    finding =
+                        CASE
+                            WHEN @what_to_check NOT IN ('all', 'system')
+                            THEN 'error reporting skipped, @what_to_check set to ' +
+                                 @what_to_check
+                            WHEN @what_to_check IN ('all', 'system')
+                            THEN 'no severe errors found between ' +
+                                 RTRIM(CONVERT(date, @start_date)) +
+                                 ' and ' +
+                                 RTRIM(CONVERT(date, @end_date)) +
+                                 ' with @warnings_only set to ' +
+                                 RTRIM(@warnings_only) +
+                                 '.'
+                            ELSE 'no severe errors found!'
+                        END;
+
+                RAISERROR('No error data found', 0, 0) WITH NOWAIT;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+            SELECT
+                ' + CASE
+                        WHEN @log_to_table = 1
+                        THEN N''
+                        ELSE N'finding = ''severe errors reported'','
+                    END +
+              N'
+                ei.event_time,
+                ei.error_number,
+                ei.severity,
+                ei.state,
+                ei.message,
+                ei.database_name,
+                ei.database_id
+            FROM #error_info AS ei';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for severe errors */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_severe_errors, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_severe_errors
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql = @dsql + N'
+            WHERE ei.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql = @dsql + N'
+            ORDER BY
+                ei.event_time DESC,
+                ei.severity DESC,
+                ei.error_number
+            OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+            INSERT INTO
+                ' + @log_table_severe_errors + N'
+            (
+                event_time,
+                error_number,
+                severity,
+                state,
+                message,
+                database_name,
+                database_id
+            )' +
+                @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+
+            /* For ignored errors, only display to client */
+            IF  @log_to_table = 0
+            AND @debug = 1
+            BEGIN
+                SELECT
+                    error_numbers_ignored =
+                        N'Error Number Ignored: ' +
+                        CONVERT(nvarchar(100), ie.error_number)
+                FROM #ignore_errors AS ie;
+            END;
+        END;
+    END; /*End error_reported analysis*/
+
+    /*Grab useless stuff*/
+
+    /*
+    I'm pulling this out for now, until I find a good use for it.
+    SELECT
+        event_time =
+            DATEADD
+            (
+                MINUTE,
+                DATEDIFF
+                (
+                    MINUTE,
+                    GETUTCDATE(),
+                    SYSDATETIME()
+                ),
+                w.x.value('(//@timestamp)[1]', 'datetime2')
+            ),
+        sessionId =
+            w2.x2.value('@sessionId', 'bigint'),
+        requestId =
+            w2.x2.value('@requestId', 'bigint'),
+        command =
+            w2.x2.value('@command', 'nvarchar(256)'),
+        taskAddress =
+            CONVERT
+            (
+                binary(8),
+                RIGHT
+                (
+                    '0000000000000000' +
+                    SUBSTRING
+                    (
+                        w2.x2.value('@taskAddress', 'varchar(18)'),
+                        3,
+                        18
+                    ),
+                    16
+                ),
+                2
+            ),
+        cpuUtilization =
+            w2.x2.value('@cpuUtilization', 'bigint'),
+        cpuTimeMs =
+            w2.x2.value('@cpuTimeMs', 'bigint'),
+        xml = w2.x2.query('.')
+    INTO #useless
+    FROM #sp_server_diagnostics_component_result AS wi
+    CROSS APPLY wi.sp_server_diagnostics_component_result.nodes('//event') AS w(x)
+    CROSS APPLY w.x.nodes('//data[@name="data"]/value/queryProcessing/cpuIntensiveRequests/request') AS w2(x2)
+    WHERE w.x.exist('(data[@name="component"]/text[.= "QUERY_PROCESSING"])') = 1
+    AND   w.x.exist('//data[@name="data"]/value/queryProcessing/cpuIntensiveRequests/request') = 1
+    AND  (w.x.exist('(data[@name="state"]/text[.= "WARNING"])') = @warnings_only OR @warnings_only = 0)
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @debug = 1
+    BEGIN
+        SELECT TOP (100) table_name = '#useless, top 100 rows', x.* FROM #useless AS x ORDER BY x.event_time DESC;
+    END;
+
+    SELECT
+        finding = 'cpu intensive requests',
+        u.event_time,
+        u.sessionId,
+        u.requestId,
+        u.command,
+        u.taskAddress,
+        u.cpuUtilization,
+        u.cpuTimeMs
+    FROM #useless AS u
+    ORDER BY
+        u.cpuTimeMs DESC
+    OPTION(RECOMPILE);
+    */
+
+    /*Grab blocking stuff*/
+    IF
+    (
+        @what_to_check IN ('all', 'locking')
+    AND @skip_locks = 0
+    )
+    BEGIN
+        /*Validate database name if provided*/
+        IF  @database_name IS NOT NULL
+        AND @dbid IS NULL
+        BEGIN
+            RAISERROR('The specified database %s does not exist.', 11, 1, @database_name) WITH NOWAIT;
+            RETURN;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing locking stuff', 0, 0) WITH NOWAIT;
+        END;
+
+        INSERT
+            #blocking_xml
+        WITH
+            (TABLOCK)
+        (
+            event_time,
+            human_events_xml
+        )
+        SELECT
+            event_time =
+                DATEADD
+                (
+                    MINUTE,
+                    DATEDIFF
+                    (
+                        MINUTE,
+                        GETUTCDATE(),
+                        SYSDATETIME()
+                    ),
+                    wi.sp_server_diagnostics_component_result.value('(/event/@timestamp)[1]', 'datetime2')
+                ),
+            human_events_xml = wi.sp_server_diagnostics_component_result.query('/event/data/value/queryProcessing/blockingTasks/blocked-process-report')
+        FROM #sp_server_diagnostics_component_result AS wi
+        WHERE wi.component = 'QUERY_PROCESSING'
+        AND   wi.sp_server_diagnostics_component_result.exist('/event/data/value/queryProcessing/blockingTasks/blocked-process-report') = 1
+        /*
+        No @warnings_only filter here. It used to keep a blocked process
+        report only when the QUERY_PROCESSING component was in a WARNING
+        state, and that state follows pending tasks, not blocking, so
+        @warnings_only = 1 dropped most of the blocking.
+        */
+        OPTION(RECOMPILE);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#blocking_xml, top 100 rows',
+                x.*
+            FROM #blocking_xml AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /*Blocked queries*/
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing blocked queries', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            bx.event_time,
+            currentdbname = pa.currentdbname,
+            spid = pa.spid,
+            ecid = pa.ecid,
+            query_text_pre = bd.value('(process/inputbuf/text())[1]', 'nvarchar(max)'),
+            wait_time = pa.wait_time,
+            lastbatchstarted = pa.lastbatchstarted,
+            lastbatchcompleted = pa.lastbatchcompleted,
+            wait_resource = pa.wait_resource,
+            status = pa.status,
+            priority = pa.priority,
+            transaction_count = pa.transaction_count,
+            client_app = pa.client_app,
+            host_name = pa.host_name,
+            login_name = pa.login_name,
+            isolation_level = pa.isolation_level,
+            log_used = pa.log_used,
+            clientoption1 = pa.clientoption1,
+            clientoption2 = pa.clientoption2,
+            process_id = pa.process_id,
+            scheduler_id = pa.scheduler_id,
+            kpid = pa.kpid,
+            sbid = pa.sbid,
+            last_attention = pa.last_attention,
+            xactid = pa.xactid,
+            currentdb = pa.currentdb,
+            lock_timeout = pa.lock_timeout,
+            host_pid = pa.host_pid,
+            task_priority = pa.task_priority,
+            owner_id = pa.owner_id,
+            transaction_name = pa.transaction_name,
+            last_tran_started = pa.last_tran_started,
+            xdes = pa.xdes,
+            lock_mode = pa.lock_mode,
+            activity = 'blocked',
+            blocked_process_report = bd.query('.')
+        INTO #blocked
+        FROM #blocking_xml AS bx
+        OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report/blocked-process') AS bd(bd)
+        OUTER APPLY
+        (
+            /*
+            One pass over the process attributes, PIVOTed by name. A
+            separate value('(process/@...)[1]') per column walked the
+            whole process element, stack frames and all, 32 times per
+            row. The names compare in Latin1_General_BIN2, so they stay
+            case-sensitive the way the XPath was.
+            */
+            SELECT
+                currentdbname = CONVERT(sysname, p.currentdbname),
+                spid = CONVERT(integer, p.spid),
+                ecid = CONVERT(integer, p.ecid),
+                wait_time = CONVERT(bigint, p.waittime),
+                lastbatchstarted = CONVERT(datetime2, p.lastbatchstarted),
+                lastbatchcompleted = CONVERT(datetime2, p.lastbatchcompleted),
+                wait_resource = CONVERT(nvarchar(1024), p.waitresource),
+                status = CONVERT(nvarchar(10), p.status),
+                priority = CONVERT(integer, p.priority),
+                transaction_count = CONVERT(integer, p.trancount),
+                client_app = CONVERT(nvarchar(256), p.clientapp),
+                host_name = CONVERT(nvarchar(256), p.hostname),
+                login_name = CONVERT(nvarchar(256), p.loginname),
+                isolation_level = CONVERT(nvarchar(50), p.isolationlevel),
+                log_used = CONVERT(bigint, p.logused),
+                clientoption1 = CONVERT(bigint, p.clientoption1),
+                clientoption2 = CONVERT(bigint, p.clientoption2),
+                process_id = CONVERT(sysname, p.id),
+                scheduler_id = CONVERT(bigint, p.schedulerid),
+                kpid = CONVERT(bigint, p.kpid),
+                sbid = CONVERT(bigint, p.sbid),
+                last_attention = CONVERT(datetime2, p.lastattention),
+                xactid = CONVERT(bigint, p.xactid),
+                currentdb = CONVERT(bigint, p.currentdb),
+                lock_timeout = CONVERT(bigint, p.lockTimeout),
+                host_pid = CONVERT(bigint, p.hostpid),
+                task_priority = CONVERT(bigint, p.taskpriority),
+                owner_id = CONVERT(bigint, p.ownerId),
+                transaction_name = CONVERT(nvarchar(1024), p.transactionname),
+                last_tran_started = CONVERT(datetime2, p.lasttranstarted),
+                xdes = CONVERT(sysname, p.XDES),
+                lock_mode = CONVERT(nvarchar(10), p.lockMode)
+            FROM
+            (
+                SELECT
+                    name = pat.a.value('local-name(.)', 'sysname') COLLATE Latin1_General_BIN2,
+                    value = pat.a.value('.', 'nvarchar(1024)')
+                FROM bd.bd.nodes('process[1]/@*') AS pat(a)
+            ) AS a
+            PIVOT
+            (
+                MAX(a.value)
+                FOR a.name IN
+                (
+                    currentdbname,
+                    spid,
+                    ecid,
+                    waittime,
+                    lastbatchstarted,
+                    lastbatchcompleted,
+                    waitresource,
+                    status,
+                    priority,
+                    trancount,
+                    clientapp,
+                    hostname,
+                    loginname,
+                    isolationlevel,
+                    logused,
+                    clientoption1,
+                    clientoption2,
+                    id,
+                    schedulerid,
+                    kpid,
+                    sbid,
+                    lastattention,
+                    xactid,
+                    currentdb,
+                    lockTimeout,
+                    hostpid,
+                    taskpriority,
+                    ownerId,
+                    transactionname,
+                    lasttranstarted,
+                    XDES,
+                    lockMode
+                )
+            ) AS p
+        ) AS pa
+        WHERE bd.exist('process/@spid') = 1
+        AND   (bd.exist('process[@currentdbname = sql:variable("@database_name")]') = 1 OR @database_name IS NULL)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Adding query_text to #blocked', 0, 0) WITH NOWAIT;
+        END;
+
+        ALTER TABLE #blocked
+        ADD query_text AS
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+               query_text_pre COLLATE Latin1_General_BIN2,
+           NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+           NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+           NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
+        PERSISTED;
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#blocked, top 100 rows',
+                x.*
+            FROM #blocked AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /*Blocking queries*/
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Parsing blocking queries', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            bx.event_time,
+            currentdbname = pa.currentdbname,
+            spid = pa.spid,
+            ecid = pa.ecid,
+            query_text_pre = bg.value('(process/inputbuf/text())[1]', 'nvarchar(max)'),
+            wait_time = pa.wait_time,
+            last_transaction_started = pa.last_transaction_started,
+            last_transaction_completed = pa.last_transaction_completed,
+            wait_resource = pa.wait_resource,
+            status = pa.status,
+            priority = pa.priority,
+            transaction_count = pa.transaction_count,
+            client_app = pa.client_app,
+            host_name = pa.host_name,
+            login_name = pa.login_name,
+            isolation_level = pa.isolation_level,
+            log_used = pa.log_used,
+            clientoption1 = pa.clientoption1,
+            clientoption2 = pa.clientoption2,
+            process_id = pa.process_id,
+            scheduler_id = pa.scheduler_id,
+            kpid = pa.kpid,
+            sbid = pa.sbid,
+            last_attention = pa.last_attention,
+            xactid = pa.xactid,
+            currentdb = pa.currentdb,
+            lock_timeout = pa.lock_timeout,
+            host_pid = pa.host_pid,
+            task_priority = pa.task_priority,
+            owner_id = pa.owner_id,
+            transaction_name = pa.transaction_name,
+            last_tran_started = pa.last_tran_started,
+            xdes = pa.xdes,
+            lock_mode = pa.lock_mode,
+            activity = 'blocking',
+            blocked_process_report = bg.query('.')
+        INTO #blocking
+        FROM #blocking_xml AS bx
+        OUTER APPLY bx.human_events_xml.nodes('/blocked-process-report/blocking-process') AS bg(bg)
+        OUTER APPLY
+        (
+            /*
+            One pass over the process attributes, PIVOTed by name. A
+            separate value('(process/@...)[1]') per column walked the
+            whole process element, stack frames and all, 32 times per
+            row. The names compare in Latin1_General_BIN2, so they stay
+            case-sensitive the way the XPath was.
+            */
+            SELECT
+                currentdbname = CONVERT(sysname, p.currentdbname),
+                spid = CONVERT(integer, p.spid),
+                ecid = CONVERT(integer, p.ecid),
+                wait_time = CONVERT(bigint, p.waittime),
+                last_transaction_started = CONVERT(datetime2, p.lastbatchstarted),
+                last_transaction_completed = CONVERT(datetime2, p.lastbatchcompleted),
+                wait_resource = CONVERT(nvarchar(1024), p.waitresource),
+                status = CONVERT(nvarchar(10), p.status),
+                priority = CONVERT(integer, p.priority),
+                transaction_count = CONVERT(integer, p.trancount),
+                client_app = CONVERT(nvarchar(256), p.clientapp),
+                host_name = CONVERT(nvarchar(256), p.hostname),
+                login_name = CONVERT(nvarchar(256), p.loginname),
+                isolation_level = CONVERT(nvarchar(50), p.isolationlevel),
+                log_used = CONVERT(bigint, p.logused),
+                clientoption1 = CONVERT(bigint, p.clientoption1),
+                clientoption2 = CONVERT(bigint, p.clientoption2),
+                process_id = CONVERT(sysname, p.id),
+                scheduler_id = CONVERT(bigint, p.schedulerid),
+                kpid = CONVERT(bigint, p.kpid),
+                sbid = CONVERT(bigint, p.sbid),
+                last_attention = CONVERT(datetime2, p.lastattention),
+                xactid = CONVERT(bigint, p.xactid),
+                currentdb = CONVERT(bigint, p.currentdb),
+                lock_timeout = CONVERT(bigint, p.lockTimeout),
+                host_pid = CONVERT(bigint, p.hostpid),
+                task_priority = CONVERT(bigint, p.taskpriority),
+                owner_id = CONVERT(bigint, p.ownerId),
+                transaction_name = CONVERT(nvarchar(1024), p.transactionname),
+                last_tran_started = CONVERT(datetime2, p.lasttranstarted),
+                xdes = CONVERT(sysname, p.XDES),
+                lock_mode = CONVERT(nvarchar(10), p.lockMode)
+            FROM
+            (
+                SELECT
+                    name = pat.a.value('local-name(.)', 'sysname') COLLATE Latin1_General_BIN2,
+                    value = pat.a.value('.', 'nvarchar(1024)')
+                FROM bg.bg.nodes('process[1]/@*') AS pat(a)
+            ) AS a
+            PIVOT
+            (
+                MAX(a.value)
+                FOR a.name IN
+                (
+                    currentdbname,
+                    spid,
+                    ecid,
+                    waittime,
+                    lastbatchstarted,
+                    lastbatchcompleted,
+                    waitresource,
+                    status,
+                    priority,
+                    trancount,
+                    clientapp,
+                    hostname,
+                    loginname,
+                    isolationlevel,
+                    logused,
+                    clientoption1,
+                    clientoption2,
+                    id,
+                    schedulerid,
+                    kpid,
+                    sbid,
+                    lastattention,
+                    xactid,
+                    currentdb,
+                    lockTimeout,
+                    hostpid,
+                    taskpriority,
+                    ownerId,
+                    transactionname,
+                    lasttranstarted,
+                    XDES,
+                    lockMode
+                )
+            ) AS p
+        ) AS pa
+        WHERE bg.exist('process/@spid') = 1
+        AND   (bg.exist('process[@currentdbname = sql:variable("@database_name")]') = 1 OR @database_name IS NULL)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Adding query_text to #blocking', 0, 0) WITH NOWAIT;
+        END;
+
+        ALTER TABLE #blocking
+        ADD query_text AS
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+               query_text_pre COLLATE Latin1_General_BIN2,
+           NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+           NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+           NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
+        PERSISTED;
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#blocking, top 100 rows',
+                x.*
+            FROM #blocking AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        /*Put it together*/
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting to #blocks', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            kheb.event_time,
+            kheb.currentdbname,
+            kheb.activity,
+            kheb.spid,
+            kheb.ecid,
+            query_text =
+                CASE
+                    WHEN kheb.query_text
+                         LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N'Proc |[Database Id = %' ESCAPE N'|'
+                    THEN
+                        (
+                            SELECT
+                                /*
+                                ISNULL because either metadata function
+                                returns NULL when the database or object
+                                no longer resolves (dropped, offline,
+                                detached since the event fired) — and a
+                                NULL here nulls the whole concatenation,
+                                rendering the query column blank. The
+                                raw text still carries the database and
+                                object ids, which beats an empty cell.
+                                COALESCE, not ISNULL: ISNULL types the
+                                result as its first argument and cuts
+                                the fallback text to 257 characters.
+                                */
+                                [processing-instruction(query)] =
+                                    COALESCE
+                                    (
+                                        OBJECT_SCHEMA_NAME
+                                        (
+                                                SUBSTRING
+                                                (
+                                                    kheb.query_text,
+                                                    CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
+                                                    LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
+                                                )
+                                                ,
+                                                SUBSTRING
+                                                (
+                                                    kheb.query_text,
+                                                    CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
+                                                    CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
+                                                )
+                                        ) +
+                                        N'.' +
+                                        OBJECT_NAME
+                                        (
+                                             SUBSTRING
+                                             (
+                                                 kheb.query_text,
+                                                 CHARINDEX(N'Object Id = ', kheb.query_text) + 12,
+                                                 LEN(kheb.query_text) - (CHARINDEX(N'Object Id = ', kheb.query_text) + 12)
+                                             )
+                                             ,
+                                             SUBSTRING
+                                             (
+                                                 kheb.query_text,
+                                                 CHARINDEX(N'Database Id = ', kheb.query_text) + 14,
+                                                 CHARINDEX(N'Object Id', kheb.query_text) - (CHARINDEX(N'Database Id = ', kheb.query_text) + 14)
+                                             )
+                                        ),
+                                        kheb.query_text
+                                    )
+                            FOR XML
+                                PATH(N''),
+                                TYPE
+                        )
+                    ELSE
+                        (
+                            SELECT
+                                [processing-instruction(query)] =
+                                    kheb.query_text
+                            FOR XML
+                                PATH(N''),
+                                TYPE
+                        )
+                END,
+            wait_time_ms =
+                kheb.wait_time,
+            kheb.status,
+            kheb.isolation_level,
+            kheb.transaction_count,
+            kheb.last_transaction_started,
+            kheb.last_transaction_completed,
+            client_option_1 =
+                SUBSTRING
+                (
+                    CASE WHEN kheb.clientoption1 & 1 = 1 THEN ', DISABLE_DEF_CNST_CHECK' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 2 = 2 THEN ', IMPLICIT_TRANSACTIONS' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 4 = 4 THEN ', CURSOR_CLOSE_ON_COMMIT' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 8 = 8 THEN ', ANSI_WARNINGS' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 16 = 16 THEN ', ANSI_PADDING' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 32 = 32 THEN ', ANSI_NULLS' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 64 = 64 THEN ', ARITHABORT' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 128 = 128 THEN ', ARITHIGNORE' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 256 = 256 THEN ', QUOTED_IDENTIFIER' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 512 = 512 THEN ', NOCOUNT' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 1024 = 1024 THEN ', ANSI_NULL_DFLT_ON' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 2048 = 2048 THEN ', ANSI_NULL_DFLT_OFF' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 4096 = 4096 THEN ', CONCAT_NULL_YIELDS_NULL' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 8192 = 8192 THEN ', NUMERIC_ROUNDABORT' ELSE '' END +
+                    CASE WHEN kheb.clientoption1 & 16384 = 16384 THEN ', XACT_ABORT' ELSE '' END,
+                    3,
+                    8000
+                ),
+            client_option_2 =
+                SUBSTRING
+                (
+                    CASE WHEN kheb.clientoption2 & 1024 = 1024 THEN ', DB CHAINING' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 2048 = 2048 THEN ', NUMERIC ROUNDABORT' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 4096 = 4096 THEN ', ARITHABORT' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 8192 = 8192 THEN ', ANSI PADDING' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 16384 = 16384 THEN ', ANSI NULL DEFAULT' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 65536 = 65536 THEN ', CONCAT NULL YIELDS NULL' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 131072 = 131072 THEN ', RECURSIVE TRIGGERS' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 1048576 = 1048576 THEN ', DEFAULT TO LOCAL CURSOR' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 8388608 = 8388608 THEN ', QUOTED IDENTIFIER' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 16777216 = 16777216 THEN ', AUTO CREATE STATISTICS' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 33554432 = 33554432 THEN ', CURSOR CLOSE ON COMMIT' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 67108864 = 67108864 THEN ', ANSI NULLS' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 268435456 = 268435456 THEN ', ANSI WARNINGS' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 536870912 = 536870912 THEN ', FULL TEXT ENABLED' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 1073741824 = 1073741824 THEN ', AUTO UPDATE STATISTICS' ELSE '' END +
+                    CASE WHEN kheb.clientoption2 & 1469283328 = 1469283328 THEN ', ALL SETTABLE OPTIONS' ELSE '' END,
+                    3,
+                    8000
+                ),
+            kheb.wait_resource,
+            kheb.priority,
+            kheb.log_used,
+            kheb.client_app,
+            kheb.host_name,
+            kheb.login_name,
+            kheb.process_id,
+            kheb.scheduler_id,
+            kheb.kpid,
+            kheb.sbid,
+            kheb.last_attention,
+            kheb.xactid,
+            kheb.currentdb,
+            kheb.lock_timeout,
+            kheb.host_pid,
+            kheb.task_priority,
+            kheb.owner_id,
+            kheb.transaction_name,
+            kheb.last_tran_started,
+            kheb.xdes,
+            kheb.lock_mode,
+            kheb.blocked_process_report
+        INTO #blocks
+        FROM
+        (
+            SELECT
+                bg.*
+            FROM #blocking AS bg
+            WHERE (bg.currentdbname = @database_name
+                   OR @database_name IS NULL)
+
+            UNION ALL
+
+            SELECT
+                bd.*
+            FROM #blocked AS bd
+            WHERE (bd.currentdbname = @database_name
+                   OR @database_name IS NULL)
+        ) AS kheb
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#blocks, top 100 rows',
+                x.*
+            FROM #blocks AS x
+            ORDER BY
+                x.event_time DESC;
+        END;
+
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM #blocks AS b
+        )
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+                SELECT
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N''
+                            ELSE N'finding = ''blocked process report'','
+                        END +
+                  N'
+                    b.event_time,
+                    b.currentdbname,
+                    b.activity,
+                    b.spid,
+                    b.ecid,
+                    b.query_text,
+                    b.wait_time_ms,
+                    b.status,
+                    b.isolation_level,
+                    b.transaction_count,
+                    b.last_transaction_started,
+                    b.last_transaction_completed,
+                    b.client_option_1,
+                    b.client_option_2,
+                    b.wait_resource,
+                    b.priority,
+                    b.log_used,
+                    b.client_app,
+                    b.host_name,
+                    b.login_name,
+                    b.process_id,
+                    b.scheduler_id,
+                    b.kpid,
+                    b.sbid,
+                    b.last_attention,
+                    b.xactid,
+                    b.currentdb,
+                    b.lock_timeout,
+                    b.host_pid,
+                    b.task_priority,
+                    b.owner_id,
+                    b.transaction_name,
+                    b.last_tran_started,
+                    b.xdes,
+                    b.lock_mode,
+                    b.blocked_process_report
+                FROM #blocks AS b';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_time for blocking */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_blocking, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_blocking
+                        ),
+                        '{date_column}',
+                        'event_time'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+                WHERE b.event_time > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+                ORDER BY
+                    b.event_time DESC,
+                    CASE
+                        WHEN b.activity = ''blocking''
+                        THEN -1
+                        ELSE +1
+                    END,
+                    b.spid,
+                    b.ecid
+                OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+                INSERT INTO
+                    ' + @log_table_blocking + N'
+                (
+                    event_time,
+                    currentdbname,
+                    activity,
+                    spid,
+                    ecid,
+                    query_text,
+                    wait_time_ms,
+                    status,
+                    isolation_level,
+                    transaction_count,
+                    last_transaction_started,
+                    last_transaction_completed,
+                    client_option_1,
+                    client_option_2,
+                    wait_resource,
+                    priority,
+                    log_used,
+                    client_app,
+                    host_name,
+                    login_name,
+                    process_id,
+                    scheduler_id,
+                    kpid,
+                    sbid,
+                    last_attention,
+                    xactid,
+                    currentdb,
+                    lock_timeout,
+                    host_pid,
+                    task_priority,
+                    owner_id,
+                    transaction_name,
+                    last_tran_started,
+                    xdes,
+                    lock_mode,
+                    blocked_process_report
+                )' +
+                    @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /*
+            No-results messages are client output, and @log_to_table
+            documents itself as log-instead-of-return — same guard the
+            populated path above already uses.
+            */
+            IF @log_to_table = 0
+            BEGIN
+                SELECT
+                    finding = CASE
+                        WHEN @what_to_check NOT IN ('all', 'locking')
+                        THEN 'blocking skipped, @what_to_check set to ' + @what_to_check
+                        WHEN @skip_locks = 1
+                        THEN 'blocking skipped, @skip_locks set to 1'
+                        WHEN @what_to_check IN ('all', 'locking')
+                        THEN 'no blocking found between ' +
+                             RTRIM(CONVERT(date, @start_date)) +
+                             ' and ' +
+                             RTRIM(CONVERT(date, @end_date))
+                        ELSE 'no blocking found!'
+                    END;
+            END;
+        END;
+
+        /*Grab available plans from the cache*/
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting to #available_plans (blocking)', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT DISTINCT
+            b.*
+        INTO #available_plans
+        FROM
+        (
+            SELECT
+                finding =
+                    'available plans for blocking',
+                b.currentdbname,
+                query_text =
+                    TRY_CAST(b.query_text AS nvarchar(max)),
+                sql_handle =
+                    CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
+                stmtstart =
+                    ISNULL(n.c.value('@stmtstart', 'integer'), 0),
+                stmtend =
+                    ISNULL(n.c.value('@stmtend', 'integer'), -1)
+            FROM #blocks AS b
+            CROSS APPLY b.blocked_process_report.nodes('/blocked-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
+            WHERE (b.currentdbname = @database_name
+                    OR @database_name IS NULL)
+
+            UNION ALL
+
+            SELECT
+                finding =
+                    CONVERT(varchar(30), 'available plans for blocking'),
+                b.currentdbname,
+                query_text =
+                    TRY_CAST(b.query_text AS nvarchar(max)),
+                sql_handle =
+                    CONVERT(varbinary(64), n.c.value('@sqlhandle', 'varchar(130)'), 1),
+                stmtstart =
+                    ISNULL(n.c.value('@stmtstart', 'integer'), 0),
+                stmtend =
+                    ISNULL(n.c.value('@stmtend', 'integer'), -1)
+            FROM #blocks AS b
+            CROSS APPLY b.blocked_process_report.nodes('/blocking-process/process/executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS n(c)
+            WHERE (b.currentdbname = @database_name
+                    OR @database_name IS NULL)
+        ) AS b
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting to #deadlocks', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            x.xml_deadlock_report,
+            event_date = x.xml_deadlock_report.value('(event/@timestamp)[1]', 'datetime2'),
+            victim_id = x.xml_deadlock_report.value('(//deadlock/victim-list/victimProcess/@id)[1]', 'nvarchar(256)'),
+            deadlock_graph = x.xml_deadlock_report.query('/event/data/value/deadlock')
+        INTO #deadlocks
+        FROM #xml_deadlock_report AS x
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#deadlocks, top 100 rows',
+                x.*
+            FROM #deadlocks AS x;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting to #deadlocks_parsed', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            x.event_date,
+            x.id,
+            x.victim_id,
+            /*
+            The process element carries the name of the database it ran
+            in (currentdbname), so use that. DB_NAME() of the id is a
+            lookup at run time: once a database is dropped and its id
+            reused, an old deadlock showed the new database's name. The
+            lookup is only the fallback when the element has no name.
+            */
+            database_name =
+                COALESCE
+                (
+                    x.current_database_name,
+                    DB_NAME(x.database_id),
+                    N'UNKNOWN'
+                ),
+            x.current_database_name,
+            x.query_text_pre,
+            x.priority,
+            x.log_used,
+            x.wait_time,
+            x.transaction_name,
+            x.last_tran_started,
+            x.last_batch_started,
+            x.last_batch_completed,
+            x.lock_mode,
+            x.status,
+            x.transaction_count,
+            x.client_app,
+            x.host_name,
+            x.login_name,
+            x.isolation_level,
+            client_option_1 =
+                SUBSTRING
+                (
+                    CASE WHEN x.clientoption1 & 1 = 1 THEN ', DISABLE_DEF_CNST_CHECK' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 2 = 2 THEN ', IMPLICIT_TRANSACTIONS' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 4 = 4 THEN ', CURSOR_CLOSE_ON_COMMIT' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 8 = 8 THEN ', ANSI_WARNINGS' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 16 = 16 THEN ', ANSI_PADDING' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 32 = 32 THEN ', ANSI_NULLS' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 64 = 64 THEN ', ARITHABORT' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 128 = 128 THEN ', ARITHIGNORE' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 256 = 256 THEN ', QUOTED_IDENTIFIER' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 512 = 512 THEN ', NOCOUNT' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 1024 = 1024 THEN ', ANSI_NULL_DFLT_ON' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 2048 = 2048 THEN ', ANSI_NULL_DFLT_OFF' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 4096 = 4096 THEN ', CONCAT_NULL_YIELDS_NULL' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 8192 = 8192 THEN ', NUMERIC_ROUNDABORT' ELSE '' END +
+                    CASE WHEN x.clientoption1 & 16384 = 16384 THEN ', XACT_ABORT' ELSE '' END,
+                    3,
+                    500
+                ),
+            client_option_2 =
+                SUBSTRING
+                (
+                    CASE WHEN x.clientoption2 & 1024 = 1024 THEN ', DB CHAINING' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 2048 = 2048 THEN ', NUMERIC ROUNDABORT' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 4096 = 4096 THEN ', ARITHABORT' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 8192 = 8192 THEN ', ANSI PADDING' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 16384 = 16384 THEN ', ANSI NULL DEFAULT' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 65536 = 65536 THEN ', CONCAT NULL YIELDS NULL' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 131072 = 131072 THEN ', RECURSIVE TRIGGERS' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 1048576 = 1048576 THEN ', DEFAULT TO LOCAL CURSOR' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 8388608 = 8388608 THEN ', QUOTED IDENTIFIER' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 16777216 = 16777216 THEN ', AUTO CREATE STATISTICS' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 33554432 = 33554432 THEN ', CURSOR CLOSE ON COMMIT' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 67108864 = 67108864 THEN ', ANSI NULLS' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 268435456 = 268435456 THEN ', ANSI WARNINGS' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 536870912 = 536870912 THEN ', FULL TEXT ENABLED' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 1073741824 = 1073741824 THEN ', AUTO UPDATE STATISTICS' ELSE '' END +
+                    CASE WHEN x.clientoption2 & 1469283328 = 1469283328 THEN ', ALL SETTABLE OPTIONS' ELSE '' END,
+                    3,
+                    500
+                ),
+            x.deadlock_resources,
+            x.deadlock_graph,
+            x.process_xml
+        INTO #deadlocks_parsed
+        FROM
+        (
+            SELECT
+                event_date =
+                    DATEADD
+                    (
+                        MINUTE,
+                        DATEDIFF
+                        (
+                            MINUTE,
+                            GETUTCDATE(),
+                            SYSDATETIME()
+                        ),
+                        d.event_date
+                    ),
+                d.victim_id,
+                d.deadlock_graph,
+                id = e.x.value('@id', 'sysname'),
+                database_id = e.x.value('@currentdb', 'bigint'),
+                current_database_name = e.x.value('@currentdbname', 'sysname'),
+                priority = e.x.value('@priority', 'smallint'),
+                log_used = e.x.value('@logused', 'bigint'),
+                wait_time = e.x.value('@waittime', 'bigint'),
+                transaction_name = e.x.value('@transactionname', 'sysname'),
+                last_tran_started = e.x.value('@lasttranstarted', 'datetime2'),
+                last_batch_started = e.x.value('@lastbatchstarted', 'datetime2'),
+                last_batch_completed = e.x.value('@lastbatchcompleted', 'datetime2'),
+                lock_mode = e.x.value('@lockMode', 'sysname'),
+                status = e.x.value('@status', 'sysname'),
+                transaction_count = e.x.value('@trancount', 'bigint'),
+                client_app = e.x.value('@clientapp', 'nvarchar(1024)'),
+                host_name = e.x.value('@hostname', 'sysname'),
+                login_name = e.x.value('@loginname', 'sysname'),
+                isolation_level = e.x.value('@isolationlevel', 'sysname'),
+                clientoption1 = e.x.value('@clientoption1', 'bigint'),
+                clientoption2 = e.x.value('@clientoption2', 'bigint'),
+                query_text_pre = e.x.value('(inputbuf/text())[1]', 'nvarchar(max)'),
+                process_xml = e.x.query(N'.'),
+                deadlock_resources = d.xml_deadlock_report.query('//deadlock/resource-list')
+            FROM #deadlocks AS d
+            CROSS APPLY d.xml_deadlock_report.nodes('//deadlock/process-list/process') AS e(x)
+        ) AS x
+        /* Standard "filter if supplied, pass-through if NULL" predicate
+           pairs must be combined with AND between the groups — OR let
+           rows through whenever either parameter was NULL, which makes
+           the @database_name/@dbid filter loose whenever only one side
+           was supplied. Currently masked because the validation block
+           above aborts when the two disagree, but the shape was
+           wrong and would break if that validation ever relaxed. */
+        WHERE (x.database_id = @dbid
+               OR @dbid IS NULL)
+        AND   (x.current_database_name = @database_name
+               OR @database_name IS NULL)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Adding query_text to #deadlocks_parsed', 0, 0) WITH NOWAIT;
+        END;
+
+        ALTER TABLE #deadlocks_parsed
+        ADD query_text AS
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+               query_text_pre COLLATE Latin1_General_BIN2,
+           NCHAR(31),N'?'),NCHAR(30),N'?'),NCHAR(29),N'?'),NCHAR(28),N'?'),NCHAR(27),N'?'),NCHAR(26),N'?'),NCHAR(25),N'?'),NCHAR(24),N'?'),NCHAR(23),N'?'),NCHAR(22),N'?'),
+           NCHAR(21),N'?'),NCHAR(20),N'?'),NCHAR(19),N'?'),NCHAR(18),N'?'),NCHAR(17),N'?'),NCHAR(16),N'?'),NCHAR(15),N'?'),NCHAR(14),N'?'),NCHAR(12),N'?'),
+           NCHAR(11),N'?'),NCHAR(8),N'?'),NCHAR(7),N'?'),NCHAR(6),N'?'),NCHAR(5),N'?'),NCHAR(4),N'?'),NCHAR(3),N'?'),NCHAR(2),N'?'),NCHAR(1),N'?'),NCHAR(0),N'?')
+        PERSISTED;
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#deadlocks_parsed, top 100 rows',
+                x.*
+            FROM #deadlocks_parsed AS x;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Returning deadlocks', 0, 0) WITH NOWAIT;
+        END;
+
+        IF EXISTS
+        (
+            SELECT
+                1/0
+            FROM #deadlocks_parsed AS dp
+        )
+        BEGIN
+            /* Build the query */
+            SET @dsql = N'
+                SELECT
+                    ' + CASE
+                            WHEN @log_to_table = 1
+                            THEN N''
+                            ELSE N'finding = ''xml deadlock report'','
+                        END +
+                  N'
+                    dp.event_date,
+                    is_victim =
+                        CASE
+                            WHEN dp.id = dp.victim_id
+                            THEN 1
+                            ELSE 0
+                        END,
+                    dp.database_name,
+                    dp.current_database_name,
+                    query_text =
+                        CASE
+                            WHEN dp.query_text
+                                 LIKE CONVERT(nvarchar(1), 0x0a00, 0) + N''Proc |[Database Id = %'' ESCAPE N''|''
+                            THEN
+                                (
+                                    SELECT
+                                        /*
+                                        Same ISNULL guard as the blocking
+                                        twin above: a dropped or offline
+                                        database/object NULLs the metadata
+                                        functions, and the concatenation
+                                        with them — falling back to the
+                                        raw text keeps the ids visible.
+                                        COALESCE, not ISNULL: ISNULL types
+                                        the result as its first argument and
+                                        cuts the fallback to 257 characters.
+                                        */
+                                        [processing-instruction(query)] =
+                                            COALESCE
+                                            (
+                                                OBJECT_SCHEMA_NAME
+                                                (
+                                                        SUBSTRING
+                                                        (
+                                                            dp.query_text,
+                                                            CHARINDEX(N''Object Id = '', dp.query_text) + 12,
+                                                            LEN(dp.query_text) - (CHARINDEX(N''Object Id = '', dp.query_text) + 12)
+                                                        )
+                                                        ,
+                                                        SUBSTRING
+                                                        (
+                                                            dp.query_text,
+                                                            CHARINDEX(N''Database Id = '', dp.query_text) + 14,
+                                                            CHARINDEX(N''Object Id'', dp.query_text) - (CHARINDEX(N''Database Id = '', dp.query_text) + 14)
+                                                        )
+                                                ) +
+                                                N''.'' +
+                                                OBJECT_NAME
+                                                (
+                                                     SUBSTRING
+                                                     (
+                                                         dp.query_text,
+                                                         CHARINDEX(N''Object Id = '', dp.query_text) + 12,
+                                                         LEN(dp.query_text) - (CHARINDEX(N''Object Id = '', dp.query_text) + 12)
+                                                     )
+                                                     ,
+                                                     SUBSTRING
+                                                     (
+                                                         dp.query_text,
+                                                         CHARINDEX(N''Database Id = '', dp.query_text) + 14,
+                                                         CHARINDEX(N''Object Id'', dp.query_text) - (CHARINDEX(N''Database Id = '', dp.query_text) + 14)
+                                                     )
+                                                ),
+                                                dp.query_text
+                                            )
+                                    FOR XML
+                                        PATH(N''''),
+                                        TYPE
+                                )
+                            ELSE
+                                (
+                                    SELECT
+                                        [processing-instruction(query)] =
+                                            dp.query_text
+                                    FOR XML
+                                        PATH(N''''),
+                                        TYPE
+                                )
+                        END,
+                    dp.deadlock_resources,
+                    dp.isolation_level,
+                    dp.lock_mode,
+                    dp.status,
+                    dp.wait_time,
+                    dp.log_used,
+                    dp.transaction_name,
+                    dp.transaction_count,
+                    dp.client_option_1,
+                    dp.client_option_2,
+                    dp.last_tran_started,
+                    dp.last_batch_started,
+                    dp.last_batch_completed,
+                    dp.client_app,
+                    dp.host_name,
+                    dp.login_name,
+                    dp.priority,
+                    dp.deadlock_graph
+                FROM #deadlocks_parsed AS dp';
+
+            /* Add the WHERE clause only for table logging */
+            IF @log_to_table = 1
+            BEGIN
+                /* Get max event_date for deadlocks */
+                SET @mdsql_execute =
+                    REPLACE
+                    (
+                        REPLACE
+                        (
+                            REPLACE
+                            (
+                                @mdsql_template,
+                                '{table_check_literal}',
+                                REPLACE(@log_table_deadlocks, N'''', N'''''')
+                            ),
+                            '{table_check}',
+                            @log_table_deadlocks
+                        ),
+                        '{date_column}',
+                        'event_date'
+                    );
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @mdsql_execute;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @mdsql_execute,
+                  N'@max_event_time datetime2(7) OUTPUT,
+                    @fallback_date datetime2(7)',
+                    @max_event_time OUTPUT,
+                    @fallback_date;
+
+                SET @dsql += N'
+                WHERE dp.event_date > @max_event_time';
+            END;
+
+            /* Add the ORDER BY clause */
+            SET @dsql += N'
+                ORDER BY
+                    dp.event_date,
+                    is_victim
+                OPTION(RECOMPILE);
+            ';
+
+            /* Handle table logging */
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql = N'
+                INSERT INTO
+                    ' + @log_table_deadlocks + N'
+                (
+                    event_date,
+                    is_victim,
+                    database_name,
+                    current_database_name,
+                    query_text,
+                    deadlock_resources,
+                    isolation_level,
+                    lock_mode,
+                    status,
+                    wait_time,
+                    log_used,
+                    transaction_name,
+                    transaction_count,
+                    client_option_1,
+                    client_option_2,
+                    last_tran_started,
+                    last_batch_started,
+                    last_batch_completed,
+                    client_app,
+                    host_name,
+                    login_name,
+                    priority,
+                    deadlock_graph
+                )' +
+                    @dsql;
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@max_event_time datetime2(7)',
+                    @max_event_time;
+            END;
+
+            /* Execute the query for client results */
+            IF @log_to_table = 0
+            BEGIN
+                IF @debug = 1
+                BEGIN
+                    PRINT @dsql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @dsql;
+            END;
+        END;
+        ELSE
+        BEGIN
+            /*
+            Client output only — same @log_to_table guard as the
+            blocking twin above.
+            */
+            IF @log_to_table = 0
+            BEGIN
+                SELECT
+                    finding = CASE
+                        WHEN @what_to_check NOT IN ('all', 'locking')
+                        THEN 'deadlocks skipped, @what_to_check set to ' + @what_to_check
+                        WHEN @skip_locks = 1
+                        THEN 'deadlocks skipped, @skip_locks set to 1'
+                        WHEN @what_to_check IN ('all', 'locking')
+                        THEN 'no deadlocks found between ' +
+                             RTRIM(CONVERT(date, @start_date)) +
+                             ' and ' +
+                             RTRIM(CONVERT(date, @end_date))
+                        ELSE 'no deadlocks found!'
+                    END;
+            END;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting #available_plans (deadlocks)', 0, 0) WITH NOWAIT;
+        END;
+
+        INSERT
+            #available_plans WITH (TABLOCKX)
+        (
+            finding,
+            currentdbname,
+            query_text,
+            sql_handle,
+            stmtstart,
+            stmtend
+        )
+        /*
+        #deadlocks_parsed has one row per process per deadlock, so the
+        same frame repeats. DISTINCT matches the blocking branch.
+        */
+        SELECT DISTINCT
+            finding =
+                'available plans for deadlocks',
+            dp.database_name,
+            dp.query_text,
+            sql_handle =
+                CONVERT(varbinary(64), e.x.value('@sqlhandle', 'varchar(130)'), 1),
+            /*
+            The plan lookup joins on these offsets, so hard-coded zeros
+            never matched a cached statement. Read them from the frame,
+            with the same defaults as the blocking branch.
+            */
+            stmtstart =
+                ISNULL(e.x.value('@stmtstart', 'integer'), 0),
+            stmtend =
+                ISNULL(e.x.value('@stmtend', 'integer'), -1)
+        FROM #deadlocks_parsed AS dp
+        CROSS APPLY dp.process_xml.nodes('//executionStack/frame[not(@sqlhandle = "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")]') AS e(x)
+        OPTION(RECOMPILE);
+
+        IF @debug = 1
+        BEGIN
+            SELECT TOP (100)
+                table_name = '#available_plans, top 100 rows',
+                x.*
+            FROM #available_plans AS x;
+        END;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting #dm_exec_query_stats_sh', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            deqs.sql_handle,
+            deqs.plan_handle,
+            deqs.statement_start_offset,
+            deqs.statement_end_offset,
+            deqs.creation_time,
+            deqs.last_execution_time,
+            deqs.execution_count,
+            total_worker_time_ms =
+                deqs.total_worker_time / 1000.,
+            avg_worker_time_ms =
+                CONVERT(decimal(38, 6), deqs.total_worker_time / 1000. / NULLIF(deqs.execution_count, 0)),
+            total_elapsed_time_ms =
+                deqs.total_elapsed_time / 1000.,
+            avg_elapsed_time =
+                CONVERT(decimal(38, 6), deqs.total_elapsed_time / 1000. / NULLIF(deqs.execution_count, 0)),
+            /* * 1.0 forces decimal division; bigint / integer truncates */
+            executions_per_second =
+                ISNULL
+                (
+                    CONVERT
+                    (
+                        decimal(38,2),
+                        deqs.execution_count * 1.0 /
+                            NULLIF
+                            (
+                                DATEDIFF
+                                (
+                                    SECOND,
+                                    deqs.creation_time,
+                                    NULLIF(deqs.last_execution_time, '1900-01-01 00:00:00.000')
+                                ),
+                                0
+                            )
+                    ),
+                    0
+                ),
+            total_physical_reads_mb =
+                deqs.total_physical_reads * 8. / 1024.,
+            total_logical_writes_mb =
+                deqs.total_logical_writes * 8. / 1024.,
+            total_logical_reads_mb =
+                deqs.total_logical_reads * 8. / 1024.,
+            min_grant_mb =
+                deqs.min_grant_kb / 1024.,
+            max_grant_mb =
+                deqs.max_grant_kb / 1024.,
+            min_used_grant_mb =
+                deqs.min_used_grant_kb / 1024.,
+            max_used_grant_mb =
+                deqs.max_used_grant_kb / 1024.,
+            deqs.min_reserved_threads,
+            deqs.max_reserved_threads,
+            deqs.min_used_threads,
+            deqs.max_used_threads,
+            deqs.total_rows
+        INTO #dm_exec_query_stats_sh
+        FROM sys.dm_exec_query_stats AS deqs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #available_plans AS ap
+            WHERE ap.sql_handle = deqs.sql_handle
+        )
+        AND deqs.query_hash IS NOT NULL;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Indexing #dm_exec_query_stats_sh', 0, 0) WITH NOWAIT;
+        END;
+
+        CREATE CLUSTERED INDEX
+            deqs_sh
+        ON #dm_exec_query_stats_sh
+        (
+            sql_handle,
+            plan_handle
+        );
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Inserting #all_available_plans (deadlocks)', 0, 0) WITH NOWAIT;
+        END;
+
+        SELECT
+            ap.finding,
+            ap.currentdbname,
+            query_text =
+                TRY_CAST(ap.query_text AS xml),
+            ap.query_plan,
+            ap.creation_time,
+            ap.last_execution_time,
+            ap.execution_count,
+            ap.executions_per_second,
+            ap.total_worker_time_ms,
+            ap.avg_worker_time_ms,
+            ap.total_elapsed_time_ms,
+            ap.avg_elapsed_time,
+            ap.total_logical_reads_mb,
+            ap.total_physical_reads_mb,
+            ap.total_logical_writes_mb,
+            ap.min_grant_mb,
+            ap.max_grant_mb,
+            ap.min_used_grant_mb,
+            ap.max_used_grant_mb,
+            ap.min_reserved_threads,
+            ap.max_reserved_threads,
+            ap.min_used_threads,
+            ap.max_used_threads,
+            ap.total_rows,
+            ap.sql_handle,
+            ap.statement_start_offset,
+            ap.statement_end_offset
+        INTO #all_available_plans
+        FROM
+        (
+            SELECT
+                ap.*,
+                c.statement_start_offset,
+                c.statement_end_offset,
+                c.creation_time,
+                c.last_execution_time,
+                c.execution_count,
+                c.total_worker_time_ms,
+                c.avg_worker_time_ms,
+                c.total_elapsed_time_ms,
+                c.avg_elapsed_time,
+                c.executions_per_second,
+                c.total_physical_reads_mb,
+                c.total_logical_writes_mb,
+                c.total_logical_reads_mb,
+                c.min_grant_mb,
+                c.max_grant_mb,
+                c.min_used_grant_mb,
+                c.max_used_grant_mb,
+                c.min_reserved_threads,
+                c.max_reserved_threads,
+                c.min_used_threads,
+                c.max_used_threads,
+                c.total_rows,
+                c.query_plan
+            FROM #available_plans AS ap
+            OUTER APPLY
+            (
+                SELECT
+                    deqs.*,
+                    query_plan =
+                        TRY_CAST(deps.query_plan AS xml)
+                FROM #dm_exec_query_stats_sh AS deqs
+                OUTER APPLY sys.dm_exec_text_query_plan
+                (
+                    deqs.plan_handle,
+                    deqs.statement_start_offset,
+                    deqs.statement_end_offset
+                ) AS deps
+                WHERE deqs.sql_handle = ap.sql_handle
+                AND   deqs.statement_start_offset = ap.stmtstart
+                AND   deqs.statement_end_offset = ap.stmtend
+            ) AS c
+        ) AS ap
+        WHERE ap.query_plan IS NOT NULL
+        ORDER BY
+            ap.avg_worker_time_ms DESC
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /*
+        The available-plans grids and their no-plans messages are client
+        output with no logging counterpart, so the documented
+        log-instead-of-return contract suppresses the lot when
+        @log_to_table = 1.
+        */
+        IF @log_to_table = 0
+        BEGIN
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #all_available_plans AS ap
+                WHERE ap.finding = 'available plans for blocking'
+            )
+            BEGIN
+                SELECT
+                    aap.*
+                FROM #all_available_plans AS aap
+                WHERE aap.finding = 'available plans for blocking'
+                ORDER BY
+                    aap.avg_worker_time_ms DESC
+                OPTION(RECOMPILE);
+            END;
+            ELSE
+            BEGIN
+                /* Only show this message if we found blocking but no plans */
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #blocks AS b
+                )
+                BEGIN
+                    SELECT
+                        finding = 'no cached plans found for blocking queries';
+                END;
+            END;
+
+            IF EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #all_available_plans AS ap
+                WHERE ap.finding = 'available plans for deadlocks'
+            )
+            BEGIN
+                SELECT
+                    aap.*
+                FROM #all_available_plans AS aap
+                WHERE aap.finding = 'available plans for deadlocks'
+                ORDER BY
+                    aap.avg_worker_time_ms DESC
+                OPTION(RECOMPILE);
+            END;
+            ELSE
+            BEGIN
+                /* Only show this message if we found deadlocks but no plans */
+                IF EXISTS
+                (
+                    SELECT
+                        1/0
+                    FROM #deadlocks_parsed AS dp
+                )
+                BEGIN
+                    SELECT
+                        finding = 'no cached plans found for deadlock queries';
+                END;
+            END;
+        END;
+    END; /*End locks*/
+END; /*Final End*/
+GO

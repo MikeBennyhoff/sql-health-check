@@ -1,0 +1,5 @@
+# One SQL Server per line:   host    or    host,Label
+# host can be a name, an IP address, host\INSTANCE (named instance) or host:1433 (a port).
+# Lines that start with # are ignored. Examples (remove the # and use your own names):
+# sql01
+# sql02\REPORTING,Reporting

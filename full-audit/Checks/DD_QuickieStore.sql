@@ -1,0 +1,11 @@
+-- OPT-IN. sp_QuickieStore (Darling Data, MIT license, see Kit\LICENSE_DarlingData.md): the 25 most CPU-hungry queries recorded in Query Store,
+-- across every user database that has Query Store switched on. This is query HISTORY (days or weeks), unlike the plan cache, which a restart clears.
+-- Databases with Query Store off are not looked at, so a server where it is off everywhere returns nothing: that is a finding in itself
+-- (see the Query_Store_State check). The query plan XML is left out of the result to keep the files small.
+-- Runs where sp_QuickieStore is installed in master, or with -InstallKitToTempdb (created in tempdb for this check only, then dropped).
+-- Off unless run with -IncludeOptIn DD_QuickieStore.
+-- REQUIRES-PROC: sp_QuickieStore
+-- RESULT-SET: first
+-- DROP-COLUMNS: query_plan
+-- SUMMARY-ROWS: 20
+EXEC dbo.sp_QuickieStore @get_all_databases = 1, @top = 25, @sort_order = 'cpu', @format_output = 0, @hide_help_table = 1;
