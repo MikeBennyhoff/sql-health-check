@@ -12,7 +12,7 @@ echo  happens if they are not fixed. Nothing is sent anywhere and nothing is cha
 echo  The deep checks create open-source diagnostic procedures in tempdb, one check at a time, and drop them
 echo  straight afterwards. That is the only write.
 echo.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-SqlAudit.ps1" -SummaryReport -IncludeOptIn Server_Health_Deep,Index_Health_Check,Query_Cache_Check,Backup_Risk_Check,Deadlock_Check,Memory_Per_Database,DD_QuickieStore,DD_Health_Deadlocks,DD_Pressure_Disk,DD_Pressure_Memory,DD_Pressure_Cpu -InstallKitToTempdb
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-SqlAudit.ps1" -SummaryReport -IncludeOptIn Server_Health_Deep,Query_Cache_Check,Backup_Risk_Check,Deadlock_Check,Memory_Per_Database,DD_QuickieStore,DD_Health_Deadlocks,DD_Pressure_Disk,DD_Pressure_Memory,DD_Pressure_Cpu -InstallKitToTempdb
 
 echo.
 if not defined SQLAUDIT_NOPAUSE pause

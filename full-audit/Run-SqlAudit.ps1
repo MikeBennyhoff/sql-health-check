@@ -75,7 +75,7 @@ if ($FullAudit) {
     if ($DeepScan -or $DeepScanOnly) { throw '-FullAudit does not include the DeepScan; run the DeepScan separately.' }
     $SummaryReport = $true
     $InstallKitToTempdb = $true
-    if (-not $IncludeOptIn) { $IncludeOptIn = @('Server_Health_Deep','Index_Health_Check','Query_Cache_Check','Backup_Risk_Check','Deadlock_Check','Memory_Per_Database','DD_QuickieStore','DD_Health_Deadlocks','DD_Pressure_Disk','DD_Pressure_Memory','DD_Pressure_Cpu') }
+    if (-not $IncludeOptIn) { $IncludeOptIn = @('Server_Health_Deep','Query_Cache_Check','Backup_Risk_Check','Deadlock_Check','Memory_Per_Database','DD_QuickieStore','DD_Health_Deadlocks','DD_Pressure_Disk','DD_Pressure_Memory','DD_Pressure_Cpu') }
 }
 if (-not $ChecksDir)  { $ChecksDir  = Join-Path $scriptDir 'Checks' }
 if (-not $OutRoot)    { $OutRoot    = Join-Path $scriptDir 'Output' }

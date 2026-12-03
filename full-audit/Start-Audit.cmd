@@ -11,7 +11,7 @@ echo  The deep checks (server health scan, index, query-cache, backup and deadlo
 echo  included. They create open-source diagnostic procedures in tempdb, one check at a time, and drop
 echo  them straight afterwards. That is the only write.
 echo.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-SqlAudit.ps1" -IncludeOptIn Server_Health_Deep,Index_Health_Check,Query_Cache_Check,Backup_Risk_Check,Deadlock_Check,Memory_Per_Database,DD_QuickieStore,DD_Health_Deadlocks,DD_Pressure_Disk,DD_Pressure_Memory,DD_Pressure_Cpu -InstallKitToTempdb
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-SqlAudit.ps1" -IncludeOptIn Server_Health_Deep,Query_Cache_Check,Backup_Risk_Check,Deadlock_Check,Memory_Per_Database,DD_QuickieStore,DD_Health_Deadlocks,DD_Pressure_Disk,DD_Pressure_Memory,DD_Pressure_Cpu -InstallKitToTempdb
 
 echo.
 if not defined SQLAUDIT_NOPAUSE pause

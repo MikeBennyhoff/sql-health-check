@@ -5,6 +5,6 @@ rem Files that came from a zip or a download can be blocked; unblock them so Pow
 powershell.exe -NoProfile -Command "Get-ChildItem -LiteralPath '%~dp0' -Recurse -File | Unblock-File" >nul 2>&1
 
 rem Same FULL RUN as Start-Audit.cmd, but signs in with a SQL login (asks for the user name and password; nothing is saved).
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '%~dp0Run-SqlAudit.ps1' -IncludeOptIn Server_Health_Deep,Index_Health_Check,Query_Cache_Check,Backup_Risk_Check,Deadlock_Check,Memory_Per_Database -InstallKitToTempdb -SqlCredential (Get-Credential)"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '%~dp0Run-SqlAudit.ps1' -IncludeOptIn Server_Health_Deep,Query_Cache_Check,Backup_Risk_Check,Deadlock_Check,Memory_Per_Database -InstallKitToTempdb -SqlCredential (Get-Credential)"
 echo.
 if not defined SQLAUDIT_NOPAUSE pause

@@ -15,9 +15,8 @@ For a quick look at one server in SSMS, use [`../quick-check`](../quick-check) i
   not used or enabled unless you add `-AllowXpCmdshell`.
 - **See every statement first:** `Show-Queries.cmd` connects to nothing and writes all
   the SQL the full audit would send into one file.
-- **Load:** some checks are heavy. `-FullAudit` and the `Start-Audit` launchers include
-  `Index_Health_Check`, a DeepScan check, without asking. Try a test server first and choose a quiet time on
-  production.
+- **Load:** some checks are heavy. The index diagnosis (`Index_Health_Check`) runs only with the DeepScan. Try a
+  test server first and choose a quiet time on production.
 - **The results are sensitive.** They list server, database and login names,
   permissions, file paths, error log lines and query text. Keep them private.
 
@@ -62,7 +61,7 @@ Or run the script yourself:
 | Option | What it does |
 |---|---|
 | `-ServerName a,b` | Check these servers; `servers.txt` is not read |
-| `-FullAudit` | The normal and deeper checks, with the summary page; of the DeepScan only `Index_Health_Check`, which is heavy |
+| `-FullAudit` | The normal and deeper checks, with the summary page; no DeepScan checks |
 | `-Only Waits,OS_Disk_Space` | Run only these checks |
 | `-Skip Index_Frag` | Leave checks out |
 | `-DeepScan`, `-DeepScanOnly` | Run the bigger scan |
