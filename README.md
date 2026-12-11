@@ -1,5 +1,10 @@
 # SQL Server health check
 
+**What it does:** SQL Server health check and audit scripts: plain T-SQL quick checks and a PowerShell audit.  
+**Who it is for:** DBAs, IT staff and anyone who looks after a SQL Server.  
+**Install:** download the zip from the [Releases page](https://github.com/MikeBennyhoff/sql-health-check/releases/latest) and unzip it. Nothing is installed on the server.  
+**More:** [Free SQL Server Health Check](https://bps-corp.com/Free/SQLAuditDownload). SQL Server audits, monitoring and AI tools: [Bennyhoff Products and Services](https://bps-corp.com).
+
 Two ways to find out what needs attention on a SQL Server. Nothing is installed on
 the server.
 
